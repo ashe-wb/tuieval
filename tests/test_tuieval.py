@@ -2065,6 +2065,8 @@ class PTAIndex(unittest.TestCase):
                             return [str(t.get_row_at(r)[0]) for r in range(t.row_count)], \
                                    [c.label.plain for c in t.ordered_columns]
                         sorts = {}
+                        app.screen.query_one(TabbedContent).active = "tab-pta"   # clicks land on the shown tab
+                        await pilot.pause(0.3)
                         pta_t = app.screen.query_one("#pta", DataTable)
                         sorts["up"], _ = await click_header(pta_t, "answers right")
                         sorts["down"], sorts["labels"] = await click_header(pta_t, "answers right")
@@ -2140,7 +2142,7 @@ class PTAIndex(unittest.TestCase):
             self.assertEqual(got["disagree"], [4, 0])
             self.assertGreaterEqual(len(got["opened"]), 2)
             self.assertEqual(got["opened"], {m: m for m in got["opened"]})   # a cell opens its column's model
-            self.assertEqual(got["tab"], "tab-pta")                  # Results opens on the PTA index
+            self.assertEqual(got["tab"], "tab-overview")             # Results opens on the Overview
             self.assertEqual([(r[0], r[4]) for r in got["rows"]][0], ("good", "4/4"))
             s = got["sorts"]   # a click on a column name sorts by it, a second click reverses
             self.assertEqual((s["up"], s["down"], s["kept"]), (["hosted", "good"], ["good", "hosted"], ["good", "hosted"]))
@@ -2592,7 +2594,7 @@ class FirstRun(unittest.TestCase):
         # right after Passed; the best in bold green
         self.assertEqual(out.stdout.strip(), "Passed ['[bold green]100%[/bold green]', '75%']", out.stderr[-2000:])
 
-    def test_results_open_on_pta_index(self):
+    def test_results_open_on_overview(self):
         tuieval(self.ws, "add", "my-model", "--server", "local")
         code = textwrap.dedent("""
             import asyncio
@@ -2611,7 +2613,7 @@ class FirstRun(unittest.TestCase):
         """)
         out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                              env=dict(os.environ, TUIEVAL_HOME=self.ws, TUIEVAL_DETECT_PORTS=""), timeout=60).stdout.strip()
-        self.assertEqual(out, "ResultsScreen tab-pta | PTA index | Insights | Production readiness | Per question | Failures")
+        self.assertEqual(out, "ResultsScreen tab-overview | Overview | PTA index | Insights | Readiness | Per question | Failures")
 
     def test_stream_follows_only_at_the_bottom(self):
         code = textwrap.dedent("""
@@ -4846,6 +4848,135 @@ class EndpointPrefetch(unittest.TestCase):
             late = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                                   env=dict(os.environ, TUIEVAL_HOME=ws, XDG_CACHE_HOME=cache))
             self.assertEqual(json.loads(late.stdout)["calls"], ["x/a", "x/b", "x/down"], late.stderr)
+
+
+class Dashboard(unittest.TestCase):
+    """Results answer first: the Overview's cards and best per use case, the Readiness matrix with its
+    detail pane (dashboard.py)."""
+
+    def test_pieces(self):
+        from tuieval import dashboard
+        from tuieval.verdict import Verdict
+        self.assertEqual(Text_plain(dashboard.bar(0.5, 4)), "██  ")
+        self.assertEqual(Text_plain(dashboard.bar(1 / 16, 2)), "▏ ")        # eighth-cell steps
+        self.assertEqual(Text_plain(dashboard.bar(2, 3)), "███")              # clamped
+        ev = lambda p, n, crit=0, cert=True: {"trials": n, "passed": p, "critical_failures": crit, "critical_trials": 0,  # noqa: E731
+                                               "certified": cert, "acc_lo": p / n - 0.1, "acc_hi": min(1, p / n + 0.1)}
+        ok = Verdict("PASS", ["fine"], ev(9, 10))
+        crit = Verdict("FAIL", ["3 critical failures"], ev(8, 10, 3))
+        low = Verdict("FAIL", ["accuracy 20%"], ev(2, 10))
+        open_ = Verdict("INCONCLUSIVE", ["run Certify to finish"], ev(5, 5, cert=False))
+        none = Verdict("NO DATA", ["not run yet"], {})
+        cell = lambda v, slow=False: Text_plain(dashboard.status_cell(v, {"p": v}, slow))  # noqa: E731
+        self.assertEqual([cell(ok), cell(crit), cell(low), cell(open_), cell(none), cell(ok, True)],
+                         ["✓ 90%", "✗ 3 crit", "✗ 20%", "◐ 100%", "·", "✓ 90% ⏱"])
+        self.assertGreater(dashboard.cell_rank(ok, {"p": ok}), dashboard.cell_rank(open_, {"p": open_}))
+        self.assertIsNone(dashboard.cell_rank(none, {}))
+        table = {"a": {"X": (ok, {"p": ok}), "Y": (crit, {"q": crit})}, "b": {"X": (crit, {"p": crit})},
+                 "c": {"X": (open_, {"p": open_})}, "d": {"X": (none, {})}}
+        self.assertEqual(dashboard.kpis(table), {"ready": 1, "undecided": 1, "blocked": 1, "not run": 1})
+        self.assertEqual(sorted(table, key=lambda l: dashboard.model_rank(table[l])), ["a", "c", "b", "d"])
+        self.assertIn("✓ 1 ready", Text_plain(dashboard.kpi_line(dashboard.kpis(table))))
+        self.assertEqual(dashboard.detail_title("a", table["a"]), "a · ready for X")
+        self.assertIn("3 critical failures", Text_plain(dashboard.detail_line("Y", crit, {"q": crit})))
+        self.assertIn("→ run Certify to finish", Text_plain(dashboard.detail_line("X", open_, {"p": open_})))
+        models = [{"model": "lean", "A": 90, "tokens": 100, "total_s": 9}, {"model": "best", "A": 99, "tokens": 900,
+                  "total_s": 1}, {"model": "worse", "A": 80, "tokens": 500, "total_s": 5}]
+        self.assertEqual(dashboard.frontier(models), {"lean", "best"})          # worse: lean beats it on both
+        self.assertEqual(dashboard.frontier(models, "time"), {"best"})
+        lines = dashboard.best_lines(["X", "Y"], {}, {"X": (["m1", "m2"], [("m1", 1.0), ("m2", 1.0), ("m3", 0.97)])},
+                                     todo={"Y": "run y"})
+        self.assertIn("m1 +1 tied", Text_plain(lines[0]))
+        self.assertIn("close", Text_plain(lines[0]))                             # m3 under 5 points behind
+        self.assertIn("→ run y", Text_plain(lines[1]))
+
+    def test_overview_and_readiness_tabs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            tuieval(tmp, "init", ws)
+            d = os.path.join(ws, "packs", "apps")
+            os.makedirs(d)
+            write(os.path.join(d, "pack.toml"), 'label = "apps"\ngroup = "Building"\n[certify]\nrepeat = 1\n'
+                                                '[gate]\nmin_accuracy = 0.5\n')
+            write(os.path.join(d, "tests.yaml"), "".join(
+                f"- {{id: {t}, input: question {t}, expected: 1, reference: 'ANSWER: 1', wrong: ['ANSWER: 2']}}\n"
+                for t in "abcd"))
+            right, wrong = Mock(os.path.join(ws, "packs"), "oracle"), Mock(os.path.join(ws, "packs"), "wrong")
+            try:
+                with open(os.path.join(ws, "models.toml"), "a") as f:
+                    f.write(f'\n[servers.here]\nurl = "http://127.0.0.1:{right.port}"\n'
+                            f'\n[servers.there]\nurl = "http://127.0.0.1:{wrong.port}"\n')
+                tuieval(ws, "add", "mock", "--server", "here", "--label", "good-model-with-a-rather-long-name-q4_k_m")
+                tuieval(ws, "add", "mock", "--server", "there", "--label", "bad")
+                tuieval(ws, "run", "--tier", "certify")
+            finally:
+                right.stop()
+                wrong.stop()
+            good = "good-model-with-a-rather-long-name-q4_k_m"
+            code = textwrap.dedent("""
+                import asyncio, json
+                from tuieval.tui import EvalsApp, ResultsScreen, ReadinessDetailScreen
+                from textual.widgets import DataTable, Digits, Select, Static, TabbedContent
+                def text(w):
+                    return str(w.render())
+                async def go():
+                    app = EvalsApp({})
+                    async with app.run_test(size=(100, 40)) as pilot:
+                        await pilot.pause()
+                        app.push_screen(ResultsScreen())
+                        await pilot.pause(0.5)
+                        s, out = app.screen, {}
+                        out["tab"] = s.query_one(TabbedContent).active
+                        out["cards"] = [s.query_one(f"#ov-{k}-n", Digits).value for k in ("ready", "undecided", "blocked")]
+                        out["best"] = text(s.query_one("#ov-best", Static))
+                        g = s.query_one("#ov-readiness", DataTable)
+                        out["glance"] = [g.coordinate_to_cell_key((r, 0)).row_key.value for r in range(g.row_count)]
+                        g.focus()
+                        await pilot.press("down", "enter")                        # a model in the Overview: Readiness
+                        await pilot.pause(0.3)
+                        m = s.query_one("#readiness", DataTable)
+                        out["jumped"] = [s.query_one(TabbedContent).active, m.cursor_row]
+                        out["rows"] = [[str(c) for c in m.get_row_at(r)] for r in range(m.row_count)]
+                        out["fits"] = m.virtual_size.width <= m.size.width
+                        pane = s.query_one("#readiness-pane", Static)
+                        out["pane"] = [pane.border_title, text(pane)]
+                        await pilot.press("up")
+                        await pilot.pause(0.2)
+                        out["pane_up"] = pane.border_title
+                        s.query_one("#readiness-show", Select).value = "blocked"
+                        await pilot.pause(0.3)
+                        out["blocked"] = [m.coordinate_to_cell_key((r, 0)).row_key.value for r in range(m.row_count)]
+                        m.focus()
+                        await pilot.press("enter")
+                        await pilot.pause(0.3)
+                        d = app.screen
+                        out["detail"] = [type(d).__name__, [[str(c) for c in d.query_one("#readiness-packs", DataTable).get_row_at(0)]]]
+                        print(json.dumps(out))
+                asyncio.run(go())
+            """)
+            p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
+                               env=dict(os.environ, TUIEVAL_HOME=ws, TUIEVAL_DETECT_PORTS=""))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout.strip().splitlines()[-1])
+            self.assertEqual(out["tab"], "tab-overview")
+            self.assertEqual(out["cards"], ["1", "0", "1"])                     # good passes, bad fails
+            self.assertIn("100%", out["best"])
+            self.assertEqual(out["glance"], [good, "bad"])                       # strongest first
+            self.assertEqual(out["jumped"], ["tab-readiness", 1])
+            self.assertEqual([r[1] for r in out["rows"]], ["✓ 100%", "✗ 0%"])
+            self.assertTrue(out["rows"][0][0].startswith("good"))
+            self.assertTrue(out["fits"])                                         # no horizontal scroll at 100 columns
+            self.assertEqual(out["pane"][0], "bad · not ready for Building")
+            self.assertIn("✗ FAIL", out["pane"][1])
+            self.assertEqual(out["pane_up"], f"{good} · ready for Building")
+            self.assertEqual(out["blocked"], ["bad"])                            # Show: Blocked
+            self.assertEqual(out["detail"][0], "ReadinessDetailScreen")
+            self.assertEqual([Text_plain(c) for c in out["detail"][1][0][:3]], ["Building", "apps", "✗ FAIL"])
+
+
+def Text_plain(markup):
+    from rich.text import Text
+    return Text.from_markup(markup).plain
 
 
 if __name__ == "__main__":
