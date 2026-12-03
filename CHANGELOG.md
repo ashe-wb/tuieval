@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Faster reports: `verdict` ~7x, `insights` and `pta` ~1.5–2.5x on a large workspace. GGUF headers skip tokenizer arrays and are cached in `~/.cache/tuieval` (or `$XDG_CACHE_HOME`), pinned endpoints are fetched in parallel, pack YAML uses libyaml when available, and Insights bootstraps once. Same output.
+- Faster reports: `verdict` ~7x, `insights` and `pta` ~1.5–2.5x on a large workspace. GGUF headers skip tokenizer arrays and are cached in `~/.cache/tuieval` (or `$XDG_CACHE_HOME`), pinned endpoints are fetched in parallel and cached for an hour, pack YAML uses libyaml when available, and Insights bootstraps once. Same output.
 
 ## 0.3.0
 
