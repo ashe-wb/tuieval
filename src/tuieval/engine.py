@@ -367,6 +367,40 @@ def fetch_catalogue(server):
         return {x["id"]: x for x in json.load(r).get("data", []) if x.get("id")}
 
 
+# Endpoint lists are kept this long on disk, so commands run close together don't each ask again.
+ENDPOINT_CACHE_SECONDS = 3600
+
+
+def _endpoint_cache_path():
+    return os.path.join(machines.cache_dir(), "endpoints.json")
+
+
+def _load_endpoint_cache():
+    try:
+        with open(_endpoint_cache_path()) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_endpoint_cache(fresh):
+    """Adds fresh entries ({"<server url>|<model id>": {"at", "endpoints"}}) and drops expired ones."""
+    path = _endpoint_cache_path()
+    now = time.time()
+    data = {k: v for k, v in _load_endpoint_cache().items()
+            if isinstance(v, dict) and now - v.get("at", 0) < ENDPOINT_CACHE_SECONDS}
+    data.update(fresh)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass   # a cache: fetching again next time is fine
+
+
 def fetch_endpoints(server, model_id):
     """Every provider endpoint serving a model on OpenRouter (tag, quantization, parameters, uptime…)."""
     url = server["url"].rstrip("/").removesuffix("/v1") + f"/v1/models/{model_id}/endpoints"
@@ -1015,14 +1049,28 @@ class Engine:
                           if x.get("model") and self.cfg["servers"].get(x["server"], {}).get("pin_endpoint")}
                 wanted.add((m["server"], m["model"]))
                 todo = sorted(k for k in wanted if k not in self._endpoint_lists)
+                cache = _load_endpoint_cache()
+                now = time.time()
+                url = lambda key: self.cfg["servers"][key[0]]["url"].rstrip("/") + "|" + key[1]  # noqa: E731
+                for key in todo:
+                    hit = cache.get(url(key))
+                    if isinstance(hit, dict) and 0 <= now - hit.get("at", 0) < ENDPOINT_CACHE_SECONDS:
+                        self._endpoint_lists[key] = hit.get("endpoints") or []
+                todo = [k for k in todo if k not in self._endpoint_lists]
 
                 def fetch(key):
                     try:
                         return fetch_endpoints(self.cfg["servers"][key[0]], key[1])
                     except (OSError, ValueError) as e:
                         return e
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(todo))) as pool:
-                    self._endpoint_lists.update(zip(todo, pool.map(fetch, todo)))
+                if todo:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(todo))) as pool:
+                        fetched = dict(zip(todo, pool.map(fetch, todo)))
+                    self._endpoint_lists.update(fetched)
+                    fresh = {url(k): {"at": now, "endpoints": v} for k, v in fetched.items()
+                             if not isinstance(v, Exception)}
+                    if fresh:
+                        _save_endpoint_cache(fresh)
             eps = self._endpoint_lists[(m["server"], m["model"])]
         if isinstance(eps, Exception):
             raise eps
