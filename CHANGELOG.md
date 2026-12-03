@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Overview: the Ready / Undecided / Blocked cards show plain bold counts ("6 models") instead of large digits that some terminal fonts drew as hairlines; click a card to see those models in Readiness.
+
 ## 0.4.0
 
 - Results redesigned to answer first: a new **Overview** tab (ready / undecided / blocked counts, the reference, the best model per use case, the strongest models' verdicts, the Certify runs that settle them); **Readiness** is a model × use case matrix of ✓ ◐ ✗ cells with a detail pane; the PTA index is the **Leaderboard**, one ranked table with bars in its cells and ◆ on the accuracy/tokens frontier; **Insights** panels are cards with their conclusion first; **Failures** has a bar of failure kinds (click one to filter) and a preview pane. Settings warnings fold to one line (`i` shows them).

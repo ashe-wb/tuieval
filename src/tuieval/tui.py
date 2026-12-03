@@ -35,7 +35,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (Button, Checkbox, Collapsible, DataTable, Footer, Header, Input, Label, Log, OptionList,
-                             Digits, ProgressBar, RadioButton, RadioSet, Select, SelectionList, Static, TabbedContent,
+                             ProgressBar, RadioButton, RadioSet, Select, SelectionList, Static, TabbedContent,
                              TabPane, TextArea)
 from textual.widgets.option_list import Option
 from textual.widgets.selection_list import Selection
@@ -526,7 +526,7 @@ with the model's reasoning and answer as they stream, then recent results with t
   Overview               the answer first: how many models are ready, undecided or blocked, the
                          reference, the best model per use case, the strongest models' verdicts and the
                          Certify runs that would settle them. Results open here; enter on a model
-                         opens it in Readiness.
+                         opens it in Readiness, a click on a count card shows those models there.
   Leaderboard            the PTA index as one ranked table: accuracy (longer is better), then tokens and
                          time per answer (shorter is better; 2.4× = 2.4 times the best, ★ the best).
                          ◆ marks the frontier: no other model is both more accurate and leaner.
@@ -3005,7 +3005,7 @@ class ResultsScreen(Screen):
                                               ("undecided", "need more rounds to decide"),
                                               ("blocked", "fail a use case, pass none")):
                             with Vertical(id=f"ov-{kind}", classes=f"card card-{kind}"):
-                                yield Digits("-", id=f"ov-{kind}-n")
+                                yield Static("-", id=f"ov-{kind}-n", classes="card-n")
                                 yield Static(f"[dim]{caption}[/dim]")
                         with Vertical(id="ov-reference", classes="card"):
                             yield Static(id="ov-reference-text")
@@ -3502,6 +3502,17 @@ class ResultsScreen(Screen):
             w.update(text)
             w.display = bool(text)
 
+    def on_click(self, event):
+        """A click on the Ready, Undecided or Blocked card: Readiness, showing only those models."""
+        w = event.widget
+        while w is not None and w is not self:
+            if w.id in ("ov-ready", "ov-undecided", "ov-blocked"):
+                self.query_one(TabbedContent).active = "tab-readiness"
+                self.query_one("#readiness-show", Select).value = w.id[3:]
+                self.query_one("#readiness", DataTable).focus()
+                return
+            w = w.parent
+
     def action_ins_toggle(self, i):
         """Show a card's whole chart, or fold it again (kept for the session)."""
         opened = getattr(self.app, "ins_open", set())
@@ -3880,7 +3891,9 @@ class ResultsScreen(Screen):
         for k, title in (("ready", "✓ Ready"), ("undecided", "◐ Undecided"), ("blocked", "✗ Blocked"),
                          ("reference", "Reference")):
             self.query_one(f"#ov-{k}").border_title = title
-        digits = {k: self.query_one(f"#ov-{k}-n", Digits) for k in ("ready", "undecided", "blocked")}
+        digits = {k: self.query_one(f"#ov-{k}-n", Static) for k in ("ready", "undecided", "blocked")}
+        for k in digits:
+            self.query_one(f"#ov-{k}").tooltip = f"Click: the {k} models in Readiness"
         ref_text = self.query_one("#ov-reference-text", Static)
         rows = [r for r in self.rows if r.get("path") not in self.superseded and not r.get("error")]
         glance = self.query_one("#ov-readiness", DataTable)
@@ -3896,8 +3909,8 @@ class ResultsScreen(Screen):
         rows, models = insights.prepare(rows, picked)
         table = {l: g for l, g in getattr(self, "readiness_table", {}).items() if not picked or l in picked}
         counts = dashboard.kpis(table)
-        for k, d in digits.items():
-            d.update(str(counts[k]) if table else "-")   # smoke results: no verdicts
+        for k, d in digits.items():   # smoke results: no verdicts
+            d.update(f"{counts[k]} model{'' if counts[k] == 1 else 's'}" if table else "-")
         wanted = getattr(self.app, "insights_ref", None) or e.cfg["defaults"].get("reference")
         ref = insights.default_reference(rows, models, wanted)
         if ref:
@@ -4159,13 +4172,14 @@ class EvalsApp(App):
     .dialog-buttons Button { margin-right: 2; }
     #results-info { padding: 0 1; height: auto; }
     #ov-body { height: 1fr; }
-    #ov-cards { height: 7; margin: 1 0 0 0; }
-    .card { width: 1fr; height: 7; border: round $primary; border-title-color: $text; border-title-style: bold;
+    #ov-cards { height: 5; margin: 1 0 0 0; }
+    .card { width: 1fr; height: 5; border: round $primary; border-title-color: $text; border-title-style: bold;
             padding: 0 1; margin-right: 1; }
-    .card Digits { width: auto; }
-    .card-ready Digits { color: $success; }
-    .card-undecided Digits { color: $warning; }
-    .card-blocked Digits { color: $error; }
+    .card-ready:hover, .card-undecided:hover, .card-blocked:hover { border: round $accent; background: $boost; }
+    .card-n { text-style: bold; }
+    .card-ready .card-n { color: $success; }
+    .card-undecided .card-n { color: $warning; }
+    .card-blocked .card-n { color: $error; }
     .ov-heading { text-style: bold; color: $text-muted; padding: 1 1 0 1; }
     #ov-best { height: auto; text-wrap: nowrap; text-overflow: ellipsis; }
     #ov-readiness { height: auto; margin: 0 1; }
