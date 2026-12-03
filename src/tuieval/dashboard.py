@@ -3,6 +3,8 @@ matrix's order and detail text. Pure functions from data (verdict.readiness, pta
 markup, so they are tested without the TUI."""
 from rich.markup import escape
 
+from . import compare
+
 # One status vocabulary everywhere: the glyph and colour of a verdict.
 GLYPH = {"PASS": "✓", "FAIL": "✗", "INCONCLUSIVE": "◐", "NO DATA": "·"}
 STYLE = {"PASS": "bold green", "FAIL": "bold red", "INCONCLUSIVE": "yellow", "NO DATA": "dim"}
@@ -217,3 +219,69 @@ def next_lines(plan, pack_label=lambda n: n, limit=3):
         lines.append(f"  [b]{i}.[/b] Certify [b]{escape(m)}[/b] on {escape(packs)}"
                      f"  [dim]~{answers} answers · ~{duration(secs)}[/dim]")
     return lines
+
+
+# ---------------------------------------------------------------- Leaderboard (the PTA index as one table)
+def _per_answer_secs(secs):
+    if not secs:
+        return "-"
+    if secs < 10:
+        return f"{secs:.1f}s"
+    if secs < 60:
+        return f"{secs:.0f}s"
+    m, s = divmod(round(secs), 60)
+    return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m{s:02d}s"
+
+
+def _times(v):
+    return "" if v is None else f"{v:.1f}×" if v < 9.95 else f"{v:.0f}×"
+
+
+def leaderboard(result, wide=True, names=None, bar_w=10, cost_w=6):
+    """(header, rows) of the PTA index as one ranked table, bars inside the cells. Every cell is
+    (markup, sort value). result: pta.index; wide: also tok/s, TTFT and memory; names: {model: name to
+    show} (e.g. trimmed). ◆ marks the models on the accuracy/tokens frontier (frontier), ★ the leanest /
+    fastest."""
+    models = result["models"]
+    n = result["questions"] or 1
+    front = frontier(models) if len(models) > 2 else set()
+    most_tok = max((x["tokens"] for x in models), default=0) or 1
+    most_s = max((x["total_s"] for x in models), default=0) or 1
+    scores = any(x.get("S") is not None and round(x["S"], 1) != round(x["A"] or 0, 1) for x in models)
+    header = ["#", "Model", "Accuracy", "Right", *(["Score"] if scores else []), "Tokens / answer", "Time / answer"]
+    if wide:
+        header += ["tok/s", "TTFT s", "Mem GB"]
+    rows = []
+    for i, x in enumerate(models, 1):
+        acc = (x["A"] or 0) / 100
+        flags = ""
+        if x.get("cut"):
+            flags += f" [#ff8c00]✂{x['cut_pct']:.0f}%[/]"
+        if x.get("over"):
+            flags += f" [yellow]⚠{x['over']}[/]"
+        rank = f"{i:>2}" + (" [bold cyan]◆[/]" if x["model"] in front else "  ")
+        tag = ""
+        r = x.get("repeats")
+        if r:
+            tag = f" [{'yellow' if r[1] == 1 else 'dim'}]×{r[0]}{'' if r[0] == r[1] else f'-{r[1]}'}[/]"
+        tok = round(x["tokens"] / n)
+        secs = x["total_s"] / n
+        row = [(rank, i), (escape((names or {}).get(x["model"], x["model"])) + tag, x["model"].casefold()),
+               (f"{bar(acc, bar_w, heat(acc))} [b]{compare.pct(acc):>6}[/b]{flags}", acc),
+               (f"{x['passed']}/{x['answers']}", (x["passed"] / x["answers"] if x["answers"] else 0)),
+               *([(("-" if x.get("S") is None else compare.pct(x["S"] / 100)), x.get("S"))] if scores else []),
+               (f"[cyan]{bar(x['tokens'] / most_tok, cost_w)}[/] {tok:>7,} "
+                + ("[bold green]★[/]   " if x.get("fewest") else f"[dim]{_times(x.get('tokens_x')):>4}[/dim]"), tok),
+               (f"[magenta]{bar(x['total_s'] / most_s, cost_w)}[/] {_per_answer_secs(secs):>6} "
+                + ("[bold green]★[/]   " if x.get("fastest") else f"[dim]{_times(x.get('time_x')):>4}[/dim]"), secs)]
+        if wide:
+            row += [("-" if x.get("tps") is None else f"{x['tps']:.0f}", x.get("tps")),
+                    ("-" if x.get("ttft") is None else f"{x['ttft']:.1f}", x.get("ttft")),
+                    ("-" if x.get("memory_gb") is None else f"{x['memory_gb']:.1f}", x.get("memory_gb"))]
+        rows.append(row)
+    return header, rows
+
+
+LEADERBOARD_LEGEND = ("[dim][bold cyan]◆[/] frontier: no other model is both more accurate and leaner   "
+                      "[bold green]★[/] leanest / fastest   2.3× = times the best   [#ff8c00]✂[/] cut off at max_tokens   "
+                      "[yellow]⚠[/] over budget   [yellow]×1[/] one answer per question   click a name to hide it[/dim]")

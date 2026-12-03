@@ -2046,7 +2046,7 @@ class PTAIndex(unittest.TestCase):
                         await pilot.pause(0.5)
                         t = app.screen.query_one("#pta", DataTable)
                         rows = [[str(c) for c in t.get_row_at(i)] for i in range(t.row_count)]
-                        tri = str(app.screen.query_one("#pta-bars", Static).render())
+                        tri = str(app.screen.query_one("#pta-legend", Static).render())
                         app.screen.query_one("#pq-disagree").value = True       # right vs wrong on all 4
                         await pilot.pause(0.3)
                         pq = app.screen.query_one("#per-question", DataTable)
@@ -2062,26 +2062,31 @@ class PTAIndex(unittest.TestCase):
                             x = sum(c.get_render_width(t) for c in t.ordered_columns[:i]) + 1
                             await pilot.click(t, offset=(x, 0))
                             await pilot.pause(0.2)
-                            return [str(t.get_row_at(r)[0]) for r in range(t.row_count)], \
+                            return [t.coordinate_to_cell_key((r, 0)).row_key.value for r in range(t.row_count)], \
                                    [c.label.plain for c in t.ordered_columns]
                         sorts = {}
                         app.screen.query_one(TabbedContent).active = "tab-pta"   # clicks land on the shown tab
                         await pilot.pause(0.3)
                         pta_t = app.screen.query_one("#pta", DataTable)
-                        sorts["up"], _ = await click_header(pta_t, "answers right")
-                        sorts["down"], sorts["labels"] = await click_header(pta_t, "answers right")
+                        sorts["up"], _ = await click_header(pta_t, "Right")
+                        sorts["down"], sorts["labels"] = await click_header(pta_t, "Right")
                         app.pq_models = set()
                         app.screen.fill_pta()                                   # rebuilt: still sorted
                         await pilot.pause(0.2)
-                        sorts["kept"] = [str(pta_t.get_row_at(r)[0]) for r in range(pta_t.row_count)]
-                        bars_w = app.screen.query_one("#pta-bars", Static)
+                        sorts["kept"] = [pta_t.coordinate_to_cell_key((r, 0)).row_key.value for r in range(pta_t.row_count)]
+                        bars_w = app.screen.query_one("#pta-left-out", Static)
                         shown = [x["model"] for x in app.screen.pta_result["models"]]
-                        await pilot.click(bars_w, offset=(1, 1 + 2 + shown.index("hosted")))   # a click on its name
-                        await pilot.pause(0.3)
+                        async def click_name(model):   # a real click on the model's name
+                            pta_t = app.screen.query_one("#pta", DataTable)
+                            row = pta_t.get_row_index(model)
+                            x = sum(c.get_render_width(pta_t) for c in pta_t.ordered_columns[:1]) + 1
+                            await pilot.click(pta_t, offset=(x, pta_t.header_height + row))
+                            await pilot.click(pta_t, offset=(x, pta_t.header_height + row))
+                            await pilot.pause(0.3)
+                        await click_name("hosted")
                         clicks = {"removed": [sorted(app.pq_models), [x["model"] for x in app.screen.pta_result["models"]],
-                                              "Removed: hosted" in str(bars_w.render())]}
-                        await pilot.click(bars_w, offset=(1, 1 + 2))                         # the last one stays
-                        await pilot.pause(0.3)
+                                              "Hidden: hosted" in str(bars_w.render())]}
+                        await click_name("good")                                             # the last one stays
                         clicks["last"] = sorted(app.pq_models)
                         app.screen.action_pta_restore(0)
                         await pilot.pause(0.3)
@@ -2089,7 +2094,7 @@ class PTAIndex(unittest.TestCase):
                         app.screen.action_pta_remove(shown.index("hosted"))
                         app.screen.action_pta_restore_all()
                         await pilot.pause(0.3)
-                        clicks["all"] = [sorted(app.pq_models), "Removed" in str(bars_w.render())]
+                        clicks["all"] = [sorted(app.pq_models), "Hidden" in str(bars_w.render())]
                         sorts["clicks"] = clicks
                         app.screen.query_one(TabbedContent).active = "tab-failures"
                         await pilot.pause(0.3)
@@ -2130,7 +2135,7 @@ class PTAIndex(unittest.TestCase):
                             opened[pq.ordered_columns[col].label.plain.split(" ×")[0]] = app.screen.entries[0]["model"]
                             app.screen.dismiss()
                             await pilot.pause(0.2)
-                        print(json.dumps({"rows": rows, "bars": "P parsimony" in tri, "disagree": [both, alone], "opened": opened,
+                        print(json.dumps({"rows": rows, "bars": "frontier" in tri, "disagree": [both, alone], "opened": opened,
                                           "tab": tab, "sorts": sorts, "fails": fails}))
                 asyncio.run(go())
             """)
@@ -2138,16 +2143,16 @@ class PTAIndex(unittest.TestCase):
                                env=dict(os.environ, TUIEVAL_HOME=ws, TUIEVAL_DETECT_PORTS=""))
             got = json.loads(p.stdout.strip().splitlines()[-1]) if p.stdout.strip() else p.stderr
             self.assertIsInstance(got, dict, got)
-            self.assertTrue(got["bars"])
+            self.assertTrue(got["bars"])                                    # the legend under the Leaderboard
             self.assertEqual(got["disagree"], [4, 0])
             self.assertGreaterEqual(len(got["opened"]), 2)
             self.assertEqual(got["opened"], {m: m for m in got["opened"]})   # a cell opens its column's model
             self.assertEqual(got["tab"], "tab-overview")             # Results opens on the Overview
-            self.assertEqual([(r[0], r[4]) for r in got["rows"]][0], ("good", "4/4"))
+            self.assertEqual([(r[1].split()[0], r[3]) for r in got["rows"]][0], ("good", "4/4"))
             s = got["sorts"]   # a click on a column name sorts by it, a second click reverses
             self.assertEqual((s["up"], s["down"], s["kept"]), (["hosted", "good"], ["good", "hosted"], ["good", "hosted"]))
-            self.assertIn("answers right ▼", s["labels"])
-            c = s["clicks"]   # a click on a name in the bars leaves it out of every tab; the last one stays
+            self.assertIn("Right ▼", s["labels"])
+            c = s["clicks"]   # a click on a name in the Leaderboard leaves it out of every tab; the last one stays
             self.assertEqual(c["removed"], [["good"], ["good"], True])
             self.assertEqual(c["last"], ["good"])
             self.assertEqual(c["restored"], [["good", "hosted"], 2])
@@ -2191,7 +2196,7 @@ class PTAIndex(unittest.TestCase):
             self.assertEqual(got["shown"], [True, False])          # the checkbox only once a machine is picked
             self.assertEqual(got["options"][0], "All machines")
             self.assertIn("other-mac (4 answers)", got["options"])
-            self.assertIn("all 1 model(s) answered on other-mac (hosted models: any machine)", got["note"])
+            self.assertIn("all 1 model answered on other-mac (hosted models: any machine)", got["note"])
             self.assertEqual((got["fails"], got["box"]), ("4 failures", True))
 
 
@@ -4889,6 +4894,31 @@ class Dashboard(unittest.TestCase):
         self.assertIn("m1 +1 tied", Text_plain(lines[0]))
         self.assertIn("close", Text_plain(lines[0]))                             # m3 under 5 points behind
         self.assertIn("→ run y", Text_plain(lines[1]))
+
+    def test_leaderboard_rows(self):
+        from tuieval import dashboard, pta
+
+        def row(model, test, ok, secs, tokens, finish=False):
+            return {"model": model, "suite": "p", "test": f"p: {test}", "ok": ok, "latency": secs * 1000,
+                    "tokens": tokens, "truncated": finish, "gen_tps": 50, "repeat": 0}
+        rows = [row(m, t, ok, secs, tok, cut) for m, ok, secs, tok, cut in
+                (("lean", True, 2, 100, False), ("best", True, 1, 900, False), ("worse", False, 9, 500, True))
+                for t in ("q1", "q2")]
+        rows[1]["ok"] = False   # lean: 1 of 2
+        res = pta.index(rows, min_score=0)
+        header, table = dashboard.leaderboard(res, wide=False)
+        self.assertEqual(header, ["#", "Model", "Accuracy", "Right", "Tokens / answer", "Time / answer"])
+        plain = {Text_plain(r[1][0]).split()[0]: [Text_plain(c[0]) for c in r] for r in table}
+        self.assertEqual([Text_plain(r[1][0]).split()[0] for r in table], ["best", "lean", "worse"])   # by accuracy
+        self.assertIn("◆", plain["best"][0])                     # most accurate
+        self.assertIn("◆", plain["lean"][0])                     # leanest
+        self.assertNotIn("◆", plain["worse"][0])                 # lean beats it on both
+        self.assertTrue(plain["lean"][4].rstrip().endswith("★"))  # fewest tokens
+        self.assertIn("✂100%", plain["worse"][2])                # every answer cut off
+        self.assertEqual(plain["lean"][3], "1/2")
+        self.assertEqual(table[0][2][1], 1.0)                     # sorts by the accuracy, not the bar
+        header, _ = dashboard.leaderboard(res, wide=True, names={"best": "b…t"})
+        self.assertEqual(header[-3:], ["tok/s", "TTFT s", "Mem GB"])
 
     def test_overview_and_readiness_tabs(self):
         with tempfile.TemporaryDirectory() as tmp:
