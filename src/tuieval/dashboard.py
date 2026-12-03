@@ -302,3 +302,36 @@ def insight_card(panel, index, open_=False, fold=12, action=None):
         chart = lines + ([f"[@click={action}({index})]fold[/]"] if len(lines) > fold + 2 and action else [])
     rest = "\n".join(f"[bold cyan]→[/] {escape(a)}" for a in acts[1:6])
     return head, "\n".join(chart), rest
+
+
+# ---------------------------------------------------------------- Failures
+def kind_bar(counts, kinds, width, picked="", action=None):
+    """The failures' kinds as one proportional bar, and a legend line with each kind's share (a click on
+    one calls action('<kind>'); picked: the kind shown, underlined). counts: {kind: n}; kinds:
+    insights.KINDS. (bar, legend) as markup; ("", "") when there are none."""
+    total = sum(counts.values())
+    if not total:
+        return "", ""
+    shown = [(k, color, ch) for k, color, ch in kinds if counts.get(k)]
+    cells, used = {}, 0
+    for k, *_ in shown:   # largest remainder, so the bar is exactly width cells and every kind shows
+        cells[k] = max(1, int(width * counts[k] / total))
+        used += cells[k]
+    rest = sorted(shown, key=lambda x: -(width * counts[x[0]] / total % 1))
+    i = 0
+    while used < width and rest:
+        cells[rest[i % len(rest)][0]] += 1
+        used, i = used + 1, i + 1
+    while used > width:   # the minimum of 1 each overshot: take from the biggest
+        big = max(cells, key=cells.get)
+        cells[big] -= 1
+        used -= 1
+    bar = "".join(f"[{color}]{ch * cells[k]}[/]" for k, color, ch in shown)
+    parts = []
+    for k, color, _ in shown:
+        label = f"[{color}]■[/] {k} {100 * counts[k] / total:.0f}% [dim]({counts[k]})[/dim]"
+        if action:
+            label = f"[@click={action}('{k}')]{label}[/]"
+        parts.append(f"[u]{label}[/u]" if k == picked else label)
+    every = f"[@click={action}('')]every kind[/]" if action and picked else ""
+    return bar, " · ".join(parts) + (f"   {every}" if every else "")

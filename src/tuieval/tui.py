@@ -543,8 +543,9 @@ with the model's reasoning and answer as they stream, then recent results with t
                          p90 time per machine. PASS needs a Certify run with zero critical failures
                          over enough trials and an accuracy lower bound that clears the pack's gate.
   Per question           every question, model by model (filters: pack, level, Models disagree)
-  Failures               every wrong answer with the grader's reason (filter: Models); enter opens it
-                         in full
+  Failures               every wrong answer: a bar of the kinds of failure (click a kind to see only
+                         it), the list, and under it the highlighted one's whole reason and the end of
+                         its answer; enter opens it in full
 
 Click a column name to sort a table by it; click it again to reverse. Empty cells stay last.
 
@@ -3055,8 +3056,10 @@ class ResultsScreen(Screen):
                     yield Button("Models: all", id="fail-models")
                     yield Select(self.FAIL_KINDS, id="fail-kind", allow_blank=False, value="")
                     yield Static(id="fail-count")
-                yield Static("[dim]Enter on a row shows the whole answer, its reasoning and what was checked.[/dim]")
+                yield Static(id="fail-bar")
+                yield Static(id="fail-legend")
                 yield DataTable(id="failures", zebra_stripes=True, cursor_type="row")
+                yield Static(id="fail-pane")
         yield Footer()
 
     def on_mount(self):
@@ -3209,7 +3212,6 @@ class ResultsScreen(Screen):
         from . import insights
         f = self.query_one("#failures", DataTable)
         f.clear(columns=True)
-        f.add_columns("Model", "Level", "Test", "Answered", "Kind", "Reason")
         every = {r["model"] for r in self.rows}
         chosen = {m for m in self.app.pq_models if m in every}
         wanted = self.query_one("#fail-kind", Select).value or ""
@@ -3218,20 +3220,80 @@ class ResultsScreen(Screen):
         # compare.failures lists the failed rows in order, so they line up with fail_rows
         self.fail_rows = [r for r in rows if not r["ok"]]
         colors = {k: c for k, c, _ in insights.KINDS}
-        for i, (model, test, reason, level) in enumerate(compare.failures(rows)):
+        listed = compare.failures(rows)
+        # fit the window: model names trimmed in the middle, tests cut at the end, the reason gets the rest
+        # (the pane under the table has it in full)
+        models = sorted({m for m, *_ in listed})
+        names = trim_names(models, 30)
+        if max((cell_len(n) for n in names), default=0) > 36:   # too alike to trim apart: the pane has them in full
+            names = [mid_trim(m, 36) for m in models]
+        short = dict(zip(models, names))
+        test_w = min(36, max((len(t) for _, t, *_ in listed), default=4))
+        model_w = max((cell_len(n) for n in short.values()), default=5)
+        room = (self.size.width or self.app.size.width) - 4
+        reason_w = max(16, room - (model_w + 6 + test_w + 10 + 18) - 2 * 6)
+        f.add_column("Model", width=max(5, model_w))
+        f.add_column("Level", width=6)
+        f.add_column("Test", width=max(4, test_w))
+        f.add_column("Answered", width=10)
+        f.add_column("Kind", width=18)
+        f.add_column("Reason", width=reason_w)
+        for i, (model, test, reason, level) in enumerate(listed):
             r = self.fail_rows[i]
             when = dates.day(dates.answered_at(r.get("raw") or {}))
             k = insights.kind(r)
             checks = compare.checks_passed(r)
             label = f"{k} {checks[0]}/{checks[1]}" if checks and k in ("near miss", "partly right", "wrong") else k
-            f.add_row(model, diff_badge(level), rich_escape(test), when, f"[{colors[k]}]{label}[/]",
-                      rich_escape(reason[:130]), key=str(i))
+            test = test if len(test) <= test_w else test[:test_w - 1] + "…"
+            reason = " ".join(reason.split())
+            reason = reason if len(reason) <= reason_w else reason[:reason_w - 1] + "…"
+            f.add_row(rich_escape(short[model]), diff_badge(level), rich_escape(test), when, f"[{colors[k]}]{label}[/]",
+                      rich_escape(reason), key=str(i))
         self.query_one("#fail-models", Button).label = self.models_label(chosen)
+        from . import dashboard
+        every_fail = collections.Counter(insights.kind(r) for r in self.rows
+                                         if not r["ok"] and (not chosen or r["model"] in chosen))
+        bar, legend = dashboard.kind_bar(every_fail, [k for k in insights.KINDS if k[0] != "right"],
+                                         max(20, (self.size.width or self.app.size.width) - 4), wanted,
+                                         action="screen.fail_kind")
+        self.query_one("#fail-bar", Static).update(bar)
+        self.query_one("#fail-legend", Static).update(legend)
+        pane = self.query_one("#fail-pane", Static)
+        pane.display = bool(self.fail_rows)
+        if self.fail_rows:
+            self.show_failure(f.coordinate_to_cell_key((0, 0)).row_key.value if f.row_count else None)
         n = len(self.fail_rows)
         self.query_one("#fail-count", Static).update(
             f"{n} {'' if not wanted else wanted + ' '}failure{'s' * (n != 1)}"
             + (f" of {len(chosen)} model{'s' * (len(chosen) != 1)}" if chosen else ""))
         self.sort_table(f)
+
+    def action_fail_kind(self, kind):
+        """A click on a kind under the bar: show only that kind ('' every kind)."""
+        self.query_one("#fail-kind", Select).value = kind
+
+    def show_failure(self, key):
+        """The pane under Failures: the highlighted failure's test, model and checks, the grader's whole
+        reason and the end of the answer."""
+        pane = self.query_one("#fail-pane", Static)
+        if key is None or not 0 <= int(key) < len(self.fail_rows):
+            return
+        r = self.fail_rows[int(key)]
+        checks = compare.checks_passed(r)
+        pane.border_title = rich_escape(f"{r['test']} · {r['model']}" + (f" · {checks[0]} of {checks[1]} checks"
+                                                                          if checks else ""))
+        answer = " ".join((r.get("output") or "").split())
+        tail = ("…" + answer[-240:]) if len(answer) > 240 else answer
+        reason = " ".join((r.get("reason") or "").split())
+        reason = reason if len(reason) <= 360 else reason[:359] + "…"
+        pane.update(f"{rich_escape(reason)}\n"
+                    + (f"[dim]answer:[/dim] {rich_escape(tail)}\n" if tail else "")
+                    + "[dim]enter: the whole answer, its reasoning and what was checked[/dim]")
+
+    @on(DataTable.RowHighlighted, "#failures")
+    def failure_highlighted(self, event):
+        if event.row_key is not None:
+            self.show_failure(event.row_key.value)
 
     @on(Select.Changed, "#fail-kind")
     def fail_kind_changed(self):
@@ -4150,6 +4212,13 @@ class EvalsApp(App):
     #fail-models { margin-right: 1; min-width: 20; }
     #fail-kind { width: 28; margin-right: 1; }
     #fail-count { width: auto; padding: 1 1; }
+    #fail-bar { height: 1; padding: 0 1; margin-top: 1; }
+    #fail-legend { height: auto; padding: 0 1; margin-bottom: 1; link-style: none; link-style-hover: underline; }
+    #pta-left-out { link-style: underline; }
+    #tab-failures { height: 1fr; }
+    #failures { height: 1fr; }
+    #fail-pane { height: auto; max-height: 8; border: round $accent; border-title-color: $text;
+                 border-title-style: bold; padding: 0 1; }
     #pq-compare-title { padding: 0 1; height: auto; }
     #pq-summary { height: auto; }   /* every picked model, no scrolling: the tab scrolls instead */
     #pq-legend { padding: 0 1; height: auto; }
