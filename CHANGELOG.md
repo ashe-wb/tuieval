@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.1
+
 - Overview: the Ready / Undecided / Blocked cards show plain bold counts ("6 models") instead of large digits that some terminal fonts drew as hairlines; click a card to see those models in Readiness.
 
 ## 0.4.0
