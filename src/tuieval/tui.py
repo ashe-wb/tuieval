@@ -534,7 +534,9 @@ with the model's reasoning and answer as they stream, then recent results with t
                          max_tokens sent (over budget), ×n answers per question (×1: one answer decides
                          each result). Partial credit shows as Score when it differs. Click a model's
                          name to hide it (every tab); "show which" lists the models not compared.
-  Insights               charts with what to do next, against a reference model
+  Insights               one card per question (who's worth keeping, best per use case, fine-tunes vs
+                         their base, why answers fail, accuracy vs cost, question health, next runs):
+                         its conclusion on top, the chart under it ("show all" unfolds a long one)
   Readiness              one verdict per model and use case: ✓ pass, ✗ fail (n crit = critical
                          failures), ◐ undecided, · not run, ⏱ too slow on this machine. The pane
                          under it says why for the highlighted model; enter shows every pack and the
@@ -3377,6 +3379,10 @@ class ResultsScreen(Screen):
         rows = [r for r in self.rows if r.get("path") not in self.superseded]
         body = self.query_one("#ins-panels", Static)
         if not rows:
+            for old in getattr(self, "ins_cards", []):
+                old[0].remove()
+            self.ins_cards = []
+            body.display = True
             body.update("No finished results yet.")
             return
         sel = self.query_one("#ins-ref", Select)
@@ -3397,9 +3403,42 @@ class ResultsScreen(Screen):
         main = os.path.abspath(self.results_dir or e.results_dir) == os.path.abspath(e.results_dir)
         bases = {m["label"]: m["base"] for m in e.cfg["models"] if m.get("base")}
         by = self.query_one("#ins-cost", Select).value or "tokens"
+        width = self.size.width or self.app.size.width
+        names = dict(zip(models, trim_names(models, max(20, min(48, width - 88)))))   # charts fit the cards
         out = insights.panels(rows, models, e.packs, ref, bases, by, engine=e if main else None,
-                              ran_on=self.ran_on())
-        body.update("\n\n".join(insights.render(p, i) for i, p in enumerate(out, 1)))
+                              ran_on=self.ran_on(), names=names)
+        body.update("")
+        body.display = False
+        self.ins_panels = out
+        # one card per panel; the cards are kept and refilled (a removed widget goes only later)
+        cards = getattr(self, "ins_cards", [])   # [(card, headline, chart, more)]
+        while len(cards) > len(out):
+            cards.pop()[0].remove()
+        new = []
+        for _ in range(len(out) - len(cards)):
+            parts = (Static(classes="ins-head"), Static(classes="ins-chart"), Static(classes="ins-more"))
+            new.append((Vertical(*parts, classes="ins-card"), *parts))
+        if new:
+            self.query_one("#ins-body", VerticalScroll).mount_all([c[0] for c in new])
+        self.ins_cards = cards + new
+        for i, p in enumerate(out):
+            self.ins_cards[i][0].border_title = f"{i + 1}  {p['title']}"
+            self.render_insight(i)
+
+    def render_insight(self, i):
+        from . import dashboard
+        p = self.ins_panels[i]
+        open_ = p["title"] in getattr(self.app, "ins_open", set())
+        for w, text in zip(self.ins_cards[i][1:], dashboard.insight_card(p, i, open_, action="screen.ins_toggle")):
+            w.update(text)
+            w.display = bool(text)
+
+    def action_ins_toggle(self, i):
+        """Show a card's whole chart, or fold it again (kept for the session)."""
+        opened = getattr(self.app, "ins_open", set())
+        title = self.ins_panels[i]["title"]
+        self.app.ins_open = opened ^ {title}
+        self.render_insight(i)
 
     @on(Select.Changed, "#pta-min-score")
     def pta_min_score_changed(self, event):
@@ -4092,6 +4131,11 @@ class EvalsApp(App):
     #ins-controls Select { width: 40; margin-right: 1; }
     #ins-controls #ins-cost { width: 20; }
     #ins-body { height: 1fr; }
+    .ins-card { height: auto; border: round $primary; border-title-color: $text; border-title-style: bold;
+                padding: 0 1; margin: 1 1 0 0; }
+    .ins-head { margin-bottom: 1; }
+    .ins-chart { text-wrap: nowrap; text-overflow: ellipsis; }
+    .ins-more { margin-top: 1; }
     #pta-controls Select { width: 28; margin-right: 1; }
     #pta-controls #pta-sort { width: 18; }
     #pta-controls #pta-min-score { width: 18; }
