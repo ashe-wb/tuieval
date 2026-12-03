@@ -32,6 +32,9 @@ import yaml
 from . import graders
 from . import workspace
 
+# libyaml's loader when PyYAML was built with it (several times faster), else the pure-Python one
+_YamlLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 # `needs` entries tuieval knows; any other entry names a Python module the pack's grading needs
 # (e.g. "pandas"), and the pack is skipped where that module isn't installed.
 CAPABILITIES = ("vision", "tools", "long_context")
@@ -140,7 +143,7 @@ def _read_tests(path):
     if path.endswith(".csv"):
         return _read_csv(path)
     with open(path) as f:
-        data = yaml.safe_load(f) or []
+        data = yaml.load(f, Loader=_YamlLoader) or []
     if not isinstance(data, list):
         raise PackError(f"{path}: expected a list of tests")
     return data
@@ -274,7 +277,7 @@ def load_pack(path):
     if meta.get("tools"):
         tools_path = os.path.join(path, meta["tools"])
         with open(tools_path) as f:
-            tools = yaml.safe_load(f) or []
+            tools = yaml.load(f, Loader=_YamlLoader) or []
 
     special = {meta.get("system"), meta.get("tools")}
     # tests.* first (hand-written, and what a smoke run picks), then any other files by name
