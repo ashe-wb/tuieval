@@ -29,6 +29,7 @@ Events are delivered as on_event(kind, **data), from the engine thread.
 """
 import base64
 import collections
+import concurrent.futures
 import contextlib
 import dataclasses
 import fcntl
@@ -833,6 +834,8 @@ class Engine:
         self.tuning_dir = os.path.join(root, "tuning")
         self._remote = {}         # label -> entry for models named at run time (openrouter:<id>)
         self._endpoints = {}      # label -> the provider endpoint a hosted model is pinned to
+        self._endpoint_lists = {}  # (server, model id) -> its endpoints (or the error fetching them)
+        self._endpoint_lock = threading.Lock()
         self._catalogues = {}
         self._add_remote_models()
 
@@ -991,7 +994,7 @@ class Engine:
                     if not previous and before.get("endpoint"):
                         previous, previous_quant = before["endpoint"], before.get("quantization")
             try:
-                eps = fetch_endpoints(server, m["model"])
+                eps = self._endpoint_list(m)
                 needs_tools = m.get("tools") is not False and any("tools" in p.needs for p in self.packs.values())
                 ep = choose_endpoint(eps, m["model"], effective_sampling(self.cfg, m), needs_tools, previous)
                 ep = ep and {"tag": ep["tag"], "provider": ep.get("provider_name"),
@@ -1002,6 +1005,28 @@ class Engine:
                 ep = {"tag": previous, "provider": None, "quantization": previous_quant} if previous else None
             self._endpoints[m["label"]] = ep
         return self._endpoints.get(m["label"])
+
+    def _endpoint_list(self, m):
+        """fetch_endpoints for a hosted model. The first call fetches every pinned model's list at
+        once, in parallel, so commands that look at many models wait for one round-trip, not one each."""
+        with self._endpoint_lock:
+            if (m["server"], m["model"]) not in self._endpoint_lists:
+                wanted = {(x["server"], x["model"]) for x in self.cfg["models"]
+                          if x.get("model") and self.cfg["servers"].get(x["server"], {}).get("pin_endpoint")}
+                wanted.add((m["server"], m["model"]))
+                todo = sorted(k for k in wanted if k not in self._endpoint_lists)
+
+                def fetch(key):
+                    try:
+                        return fetch_endpoints(self.cfg["servers"][key[0]], key[1])
+                    except (OSError, ValueError) as e:
+                        return e
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(todo))) as pool:
+                    self._endpoint_lists.update(zip(todo, pool.map(fetch, todo)))
+            eps = self._endpoint_lists[(m["server"], m["model"])]
+        if isinstance(eps, Exception):
+            raise eps
+        return eps
 
     def request_headers(self, m):
         """Extra HTTP headers for a model's requests: the server's `headers`, and its API key."""

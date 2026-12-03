@@ -11,6 +11,7 @@ the KV cache on its own (that would change answers); a quantized-KV variant is a
 import dataclasses
 import functools
 import json
+import mmap
 import os
 import platform
 import re
@@ -223,55 +224,138 @@ def detect():
 _SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 
 
-def _read(f, fmt):
-    size = struct.calcsize(fmt)
-    data = f.read(size)
-    if len(data) != size:
-        raise ValueError("truncated GGUF header")
-    return struct.unpack(fmt, data)[0]
+class _Header:
+    """A GGUF header read straight from the mapped file: offsets, no per-value file reads."""
+
+    def __init__(self, buf):
+        self.buf, self.pos = buf, 0
+
+    def take(self, fmt):
+        try:
+            (v,) = struct.unpack_from(fmt, self.buf, self.pos)
+        except struct.error:
+            raise ValueError("truncated GGUF header") from None
+        self.pos += struct.calcsize(fmt)
+        return v
+
+    def string(self):
+        n = self.take("<Q")
+        end = self.pos + n
+        if end > len(self.buf):
+            raise ValueError("truncated GGUF header")
+        s = bytes(self.buf[self.pos:end]).decode("utf-8", "replace")
+        self.pos = end
+        return s
+
+    def skip_strings(self, count):
+        """Past count strings without decoding them (a tokenizer's vocabulary)."""
+        buf, pos, size = self.buf, self.pos, len(self.buf)
+        unpack = struct.Struct("<Q").unpack_from
+        for _ in range(count):
+            if pos + 8 > size:
+                raise ValueError("truncated GGUF header")
+            pos += 8 + unpack(buf, pos)[0]
+        if pos > size:
+            raise ValueError("truncated GGUF header")
+        self.pos = pos
+
+    def value(self, vtype, keep_arrays):
+        if vtype in _SCALARS:
+            return self.take(_SCALARS[vtype])
+        if vtype == 8:
+            return self.string()
+        if vtype == 9:
+            itype, count = self.take("<I"), self.take("<Q")
+            if not keep_arrays and itype in _SCALARS:   # skip big numeric arrays in one step
+                self.pos += struct.calcsize(_SCALARS[itype]) * count
+                if self.pos > len(self.buf):
+                    raise ValueError("truncated GGUF header")
+                return None
+            if not keep_arrays and itype == 8:
+                self.skip_strings(count)
+                return None
+            items = [self.value(itype, True) for _ in range(count)]
+            return items if keep_arrays else None
+        raise ValueError(f"unknown GGUF value type {vtype}")
 
 
-def _string(f):
-    n = _read(f, "<Q")
-    return f.read(n).decode("utf-8", "replace")
+def cache_dir():
+    """Where tuieval keeps caches it can rebuild: $XDG_CACHE_HOME/tuieval (default ~/.cache/tuieval)."""
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "tuieval")
 
 
-def _value(f, vtype, keep_arrays):
-    if vtype in _SCALARS:
-        return _read(f, _SCALARS[vtype])
-    if vtype == 8:
-        return _string(f)
-    if vtype == 9:
-        itype, count = _read(f, "<I"), _read(f, "<Q")
-        if itype in _SCALARS and not keep_arrays:  # skip big numeric arrays quickly
-            f.seek(struct.calcsize(_SCALARS[itype]) * count, os.SEEK_CUR)
-            return None
-        items = [_value(f, itype, True) for _ in range(count)]
-        return items if keep_arrays else None
-    raise ValueError(f"unknown GGUF value type {vtype}")
+_GGUF_CACHE_SIZE = 256
+
+
+def _header_cache_path():
+    return os.path.join(cache_dir(), "gguf-headers.json")
+
+
+def _load_header_cache():
+    try:
+        with open(_header_cache_path()) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_header_cache(cache):
+    path = _header_cache_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(dict(list(cache.items())[-_GGUF_CACHE_SIZE:]), f)
+        os.replace(tmp, path)
+    except OSError:
+        pass   # a cache: reading the header again next time is fine
 
 
 @functools.lru_cache(maxsize=64)
 def gguf_metadata(path):
     """The key-value pairs of a GGUF file's header (no tensors are read). Arrays are kept only for
-    the per-layer attention keys; other arrays (the tokenizer's) are skipped."""
-    path = os.path.expanduser(path)
+    the per-layer attention keys; other arrays (the tokenizer's) are skipped. Kept in a small
+    on-disk cache, keyed by the file's size and modification time."""
+    path = os.path.realpath(os.path.expanduser(path))
+    st = os.stat(path)
+    stamp = [st.st_size, st.st_mtime_ns]
+    cache = _load_header_cache()
+    hit = cache.get(path)
+    if isinstance(hit, dict) and hit.get("stamp") == stamp and isinstance(hit.get("kv"), dict):
+        return hit["kv"]
+    kv = _parse_gguf(path)
+    cache.pop(path, None)
+    cache[path] = {"stamp": stamp, "kv": kv}
+    _save_header_cache(cache)
+    return kv
+
+
+def _parse_gguf(path):
     with open(path, "rb") as f:
         if f.read(4) != b"GGUF":
             raise ValueError(f"{path} is not a GGUF file")
-        version = _read(f, "<I")
-        if version < 2:
-            raise ValueError(f"GGUF version {version} is too old")
-        _read(f, "<Q")                    # tensor count
-        n_kv = _read(f, "<Q")
-        kv = {}
-        for _ in range(n_kv):
-            key = _string(f)
-            vtype = _read(f, "<I")
-            keep = vtype == 9 and (".attention." in key or key.endswith(".block_count"))
-            val = _value(f, vtype, keep)
-            if val is not None:
-                kv[key] = val
+        size = os.fstat(f.fileno()).st_size
+        with mmap.mmap(f.fileno(), size, access=mmap.ACCESS_READ) as mm:
+            h = _Header(memoryview(mm))
+            try:
+                h.pos = 4
+                version = h.take("<I")
+                if version < 2:
+                    raise ValueError(f"GGUF version {version} is too old")
+                h.take("<Q")                      # tensor count
+                n_kv = h.take("<Q")
+                kv = {}
+                for _ in range(n_kv):
+                    key = h.string()
+                    vtype = h.take("<I")
+                    keep = vtype == 9 and (".attention." in key or key.endswith(".block_count"))
+                    val = h.value(vtype, keep)
+                    if val is not None:
+                        kv[key] = val
+            finally:
+                h.buf.release()
     return kv
 
 
