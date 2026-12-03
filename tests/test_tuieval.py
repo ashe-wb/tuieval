@@ -3763,12 +3763,14 @@ class Insights(unittest.TestCase):
                         await pilot.pause(0.5)
                         app.screen.query_one(TabbedContent).active = "tab-insights"
                         await pilot.pause(0.5)
-                        text = str(app.screen.query_one("#ins-panels", Static).render())
+                        text = " ".join(str(c[0].border_title).replace("  ", " ") + " "
+                                        + " ".join(str(w.render()) for w in c[1:]) for c in app.screen.ins_cards)
                         print("good" == app.screen.query_one("#ins-ref", Select).value, "7 Next runs" in text,
                               "Behind good for certain" in text)
                         app.screen.query_one("#ins-ref", Select).value = "bad"
                         await pilot.pause(0.5)
-                        text = str(app.screen.query_one("#ins-panels", Static).render())
+                        text = " ".join(str(c[0].border_title).replace("  ", " ") + " "
+                                        + " ".join(str(w.render()) for w in c[1:]) for c in app.screen.ins_cards)
                         print("Reference: bad" in text, app.insights_ref)
                 asyncio.run(go())
             """)

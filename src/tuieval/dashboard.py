@@ -285,3 +285,20 @@ def leaderboard(result, wide=True, names=None, bar_w=10, cost_w=6):
 LEADERBOARD_LEGEND = ("[dim][bold cyan]◆[/] frontier: no other model is both more accurate and leaner   "
                       "[bold green]★[/] leanest / fastest   2.3× = times the best   [#ff8c00]✂[/] cut off at max_tokens   "
                       "[yellow]⚠[/] over budget   [yellow]×1[/] one answer per question   click a name to hide it[/dim]")
+
+
+# ---------------------------------------------------------------- Insights cards
+def insight_card(panel, index, open_=False, fold=12, action=None):
+    """An Insights panel (insights.panels) as a card: (headline, chart, more), each markup. The headline is
+    its first conclusion; the chart is folded to `fold` lines unless open_ (action names the click that
+    unfolds it, e.g. "screen.ins_toggle"); more: the other conclusions."""
+    acts = panel["actions"]
+    head = f"[b]▶ {escape(acts[0])}[/b]" if acts else ""
+    lines = panel["lines"]
+    if len(lines) > fold + 2 and not open_:
+        more = f"… {len(lines) - fold} more lines"
+        chart = lines[:fold] + [f"[dim]{more}[/dim]  [@click={action}({index})]show all[/]" if action else f"[dim]{more}[/dim]"]
+    else:
+        chart = lines + ([f"[@click={action}({index})]fold[/]"] if len(lines) > fold + 2 and action else [])
+    rest = "\n".join(f"[bold cyan]→[/] {escape(a)}" for a in acts[1:6])
+    return head, "\n".join(chart), rest

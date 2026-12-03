@@ -556,16 +556,24 @@ def ranking(rows, models, ref, vs=None):
     return sorted(acc, key=lambda m: (key(m), m))
 
 
-def panels(rows, models, packs, ref=None, bases=None, by="tokens", engine=None, ran_on=None):
-    """All seven (the last needs the engine: verdicts and answer times). Models are shown best first."""
+def panels(rows, models, packs, ref=None, bases=None, by="tokens", engine=None, ran_on=None, names=None):
+    """All seven (the last needs the engine: verdicts and answer times). Models are shown best first.
+    names: {model: name to show} in the charts (e.g. trimmed to fit); Next runs keeps the full names."""
     vs = compare.vs_reference(rows, ref) if ref else None   # the slow part (bootstraps): once for both
     order = ranking(rows, models, ref, vs)
     order += [m for m in models if m not in order]
     hosted = {m["label"] for m in engine.cfg["models"] if engine.hosted(m)} if engine is not None else set()
+    full_order, full_ref = order, ref
+    if names:
+        n = lambda m: names.get(m, m)  # noqa: E731
+        rows = [dict(r, model=n(r["model"])) for r in rows]
+        order, ref, hosted = [n(m) for m in order], (n(ref) if ref else ref), {n(m) for m in hosted}
+        vs = [dict(x, model=n(x["model"])) for x in vs] if vs else vs
+        bases = {n(k): n(v) for k, v in (bases or {}).items()}
     out = [vs_reference(rows, order, ref, vs), use_cases(rows, order, packs), vs_base(rows, order, bases or {}, packs),
            failure_mix(rows, order), accuracy_cost(rows, order, by, hosted=hosted), question_health(rows, order)]
     if engine is not None:
-        out.append(next_runs(engine, order, order, skip={ref}, ran_on=ran_on))
+        out.append(next_runs(engine, full_order, full_order, skip={full_ref}, ran_on=ran_on))
     return out
 
 
