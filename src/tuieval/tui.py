@@ -542,7 +542,14 @@ with the model's reasoning and answer as they stream, then recent results with t
                          under it says why for the highlighted model; enter shows every pack and the
                          p90 time per machine. PASS needs a Certify run with zero critical failures
                          over enough trials and an accuracy lower bound that clears the pack's gate.
-  Per question           every question, model by model (filters: pack, level, Models disagree)
+  Per question           every question, model by model (filters: pack, level, Models disagree).
+                         A cell: result (passes/answers if repeated), median tokens, median seconds;
+                         bold = fewest tokens among passing answers, cut = hit max_tokens, over = ran
+                         past max_tokens (the provider didn't stop it), ◐ = pack unfinished (not in
+                         scores), dim seconds = hosted or another machine (tokens compare across
+                         machines, seconds don't). ×tokens = most / fewest tokens across models; ×n
+                         beside a model: answers per question (×1: one answer decides each result).
+                         Click a model's column name to sort by its tokens.
   Failures               every wrong answer: a bar of the kinds of failure (click a kind to see only
                          it), the list, and under it the highlighted one's whole reason and the end of
                          its answer; enter opens it in full
@@ -3734,13 +3741,9 @@ class ResultsScreen(Screen):
         self.sort_table(table)
         self.sort_table(self.query_one("#pq-summary", DataTable))
         self.query_one("#pq-legend", Static).update(
-            f"[dim]{len(tests)} questions. Each cell: result (passes/answers if repeated), median tokens, median seconds. "
-            "[green]bold[/green] = fewest tokens among passing answers · [red]cut[/red] = hit max_tokens · "
-            "[yellow]over[/yellow] = ran past max_tokens (the provider didn't stop it) · "
-            "◐ = pack unfinished (not in scores) · dim seconds = hosted, or measured on another machine; tokens compare "
-            "across machines, seconds don't. ×tokens = most / fewest tokens across models. ×n beside a model: answers "
-            "per question (×1: one answer decides each result, the roughest). Enter on a cell opens the "
-            "answers. Click a column name to sort by it (a model's column: by its tokens).[/dim]" + ("\n[yellow]Left out, being rerun with other questions or settings: " + ", ".join(
+            f"[dim]{len(tests)} questions · cell: result, median tokens, seconds · [/dim][green]bold[/green][dim] fewest "
+            "tokens · [/dim][red]cut[/red][dim] hit max_tokens · [/dim][yellow]over[/yellow][dim] ran past it · ◐ pack "
+            "unfinished · ×n answers per question · enter: the answers · ? more[/dim]" + ("\n[yellow]Left out, being rerun with other questions or settings: " + ", ".join(
                 f"{os.path.basename(os.path.dirname(p))} · {os.path.basename(p)[:-5]}" for p in sorted(self.superseded))
                 + ". Only the new run's answers (◐) are shown for these.[/yellow]" if self.superseded else ""))
 
