@@ -4955,7 +4955,7 @@ class Dashboard(unittest.TestCase):
             code = textwrap.dedent("""
                 import asyncio, json
                 from tuieval.tui import EvalsApp, ResultsScreen, ReadinessDetailScreen
-                from textual.widgets import DataTable, Digits, Select, Static, TabbedContent
+                from textual.widgets import DataTable, Select, Static, TabbedContent
                 def text(w):
                     return str(w.render())
                 async def go():
@@ -4966,7 +4966,14 @@ class Dashboard(unittest.TestCase):
                         await pilot.pause(0.5)
                         s, out = app.screen, {}
                         out["tab"] = s.query_one(TabbedContent).active
-                        out["cards"] = [s.query_one(f"#ov-{k}-n", Digits).value for k in ("ready", "undecided", "blocked")]
+                        out["cards"] = [text(s.query_one(f"#ov-{k}-n", Static)) for k in ("ready", "undecided", "blocked")]
+                        await pilot.click("#ov-blocked")                         # a card: Readiness, only those models
+                        await pilot.pause(0.3)
+                        out["card_click"] = [s.query_one(TabbedContent).active, s.query_one("#readiness-show", Select).value,
+                                             s.query_one("#readiness", DataTable).row_count]
+                        s.query_one("#readiness-show", Select).value = ""
+                        s.query_one(TabbedContent).active = "tab-overview"
+                        await pilot.pause(0.3)
                         out["best"] = text(s.query_one("#ov-best", Static))
                         g = s.query_one("#ov-readiness", DataTable)
                         out["glance"] = [g.coordinate_to_cell_key((r, 0)).row_key.value for r in range(g.row_count)]
@@ -5012,7 +5019,8 @@ class Dashboard(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             out = json.loads(p.stdout.strip().splitlines()[-1])
             self.assertEqual(out["tab"], "tab-overview")
-            self.assertEqual(out["cards"], ["1", "0", "1"])                     # good passes, bad fails
+            self.assertEqual(out["cards"], ["1 model", "0 models", "1 model"])  # good passes, bad fails
+            self.assertEqual(out["card_click"], ["tab-readiness", "blocked", 1])
             self.assertIn("100%", out["best"])
             self.assertEqual(out["glance"], [good, "bad"])                       # strongest first
             self.assertEqual(out["jumped"], ["tab-readiness", 1])
