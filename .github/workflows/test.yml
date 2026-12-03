@@ -16,7 +16,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ["3.11", "3.12", "3.13"]
+        # macOS: oldest and newest Python only. GitHub Free runs 5 macOS jobs at a time; with 3 per run,
+        # two overlapping runs (a merge and its tag, two PRs) asked for 6 and one sat queued until cancelled.
+        exclude:
+          - os: macos-latest
+            python: "3.12"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30   # the suite takes ~5 minutes; a hang fails fast instead of running for hours
     steps:
       - uses: actions/checkout@v4
         with:
