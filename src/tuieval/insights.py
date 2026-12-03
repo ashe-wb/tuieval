@@ -101,11 +101,12 @@ def _vs_lines(results, name_of=lambda x: x["model"]):
 
 
 # ---------------------------------------------------------------- 1 vs reference
-def vs_reference(rows, models, ref):
+def vs_reference(rows, models, ref, vs=None):
+    """vs: compare.vs_reference(rows, ref), when the caller already has it."""
     title = "Who's worth keeping: accuracy against the reference"
     if not ref:
         return {"title": title, "lines": ["[dim]No reference model with answers.[/dim]"], "actions": []}
-    res = sorted((x for x in compare.vs_reference(rows, ref) if x["pack"] == "all" and x["model"] in models),
+    res = sorted((x for x in (compare.vs_reference(rows, ref) if vs is None else vs) if x["pack"] == "all" and x["model"] in models),
                  key=lambda x: -x["diff"])
     acc = statistics.fmean(r["ok"] for r in rows if r["model"] == ref) if any(r["model"] == ref for r in rows) else 0
     lines = [f"[dim]Reference: [b]{_esc(ref)}[/b] ({compare.pct(acc)} right). Paired on the questions both "
@@ -525,9 +526,12 @@ def next_runs(engine, models, ranking, limit=4, skip=(), ran_on=None):
 
 
 # ---------------------------------------------------------------- all of them
-def ranking(rows, models, ref):
-    """Models best first: by the difference to the reference (the reference first), else by accuracy."""
-    diff = {x["model"]: x["diff"] for x in compare.vs_reference(rows, ref) if x["pack"] == "all"} if ref else {}
+def ranking(rows, models, ref, vs=None):
+    """Models best first: by the difference to the reference (the reference first), else by accuracy.
+    vs: compare.vs_reference(rows, ref), when the caller already has it."""
+    if ref and vs is None:
+        vs = compare.vs_reference(rows, ref)
+    diff = {x["model"]: x["diff"] for x in vs if x["pack"] == "all"} if ref else {}
     acc = {m: statistics.fmean(r["ok"] for r in rows if r["model"] == m) for m in models
            if any(r["model"] == m for r in rows)}
     key = (lambda m: -(diff.get(m, 0) if m != ref else 0)) if diff else (lambda m: -acc.get(m, 0))
@@ -536,10 +540,11 @@ def ranking(rows, models, ref):
 
 def panels(rows, models, packs, ref=None, bases=None, by="tokens", engine=None, ran_on=None):
     """All seven (the last needs the engine: verdicts and answer times). Models are shown best first."""
-    order = ranking(rows, models, ref)
+    vs = compare.vs_reference(rows, ref) if ref else None   # the slow part (bootstraps): once for both
+    order = ranking(rows, models, ref, vs)
     order += [m for m in models if m not in order]
     hosted = {m["label"] for m in engine.cfg["models"] if engine.hosted(m)} if engine is not None else set()
-    out = [vs_reference(rows, order, ref), use_cases(rows, order, packs), vs_base(rows, order, bases or {}, packs),
+    out = [vs_reference(rows, order, ref, vs), use_cases(rows, order, packs), vs_base(rows, order, bases or {}, packs),
            failure_mix(rows, order), accuracy_cost(rows, order, by, hosted=hosted), question_health(rows, order)]
     if engine is not None:
         out.append(next_runs(engine, order, order, skip={ref}, ran_on=ran_on))

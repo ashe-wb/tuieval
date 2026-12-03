@@ -22,6 +22,9 @@ import unittest.mock
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Caches (GGUF headers) go to a scratch folder, never the user's own; subprocesses inherit it.
+_CACHE = tempfile.TemporaryDirectory()
+os.environ["XDG_CACHE_HOME"] = _CACHE.name
 GRADERS = ("answer", "rag", "reply", "tool_call", "code")
 
 
@@ -4733,6 +4736,99 @@ model = "{gguf}"
             self.assertIn("own: the 8,192 context it declares works", p.stdout + p.stderr)
             p = tuieval(ws, "tune", "--ctx", "--untuned", check=False)
             self.assertIn("--ctx needs the models named", p.stderr)
+
+
+class GgufHeader(unittest.TestCase):
+    """Reading a GGUF header skips the tokenizer's arrays and caches what it read."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        from tuieval import machines
+        self.m = machines
+        self.cache = unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": os.path.join(self.tmp.name, "c")})
+        self.cache.start()
+        self.addCleanup(self.cache.stop)
+        machines.gguf_metadata.cache_clear()
+        self.addCleanup(machines.gguf_metadata.cache_clear)
+
+    def write(self, path, tokens):
+        import struct
+        s = lambda t: struct.pack("<Q", len(t.encode())) + t.encode()  # noqa: E731
+        kv = [s("general.architecture") + struct.pack("<I", 8) + s("qwen35"),
+              s("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(tokens)) + b"".join(map(s, tokens)),
+              s("tokenizer.ggml.scores") + struct.pack("<IIQ", 9, 6, 3) + struct.pack("<3f", 1, 2, 3),
+              s("qwen35.attention.head_count_kv") + struct.pack("<IIQ", 9, 4, 2) + struct.pack("<2I", 4, 0),
+              s("qwen35.block_count") + struct.pack("<II", 4, 2)]
+        with open(path, "wb") as f:
+            f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)) + b"".join(kv))
+
+    def test_skips_tokenizer_arrays_and_keeps_attention_arrays(self):
+        path = os.path.join(self.tmp.name, "m.gguf")
+        self.write(path, ["a", "bé", "<|x|>"])
+        self.assertEqual(self.m.gguf_metadata(path), {"general.architecture": "qwen35",
+                                                      "qwen35.attention.head_count_kv": [4, 0],
+                                                      "qwen35.block_count": 2})
+
+    def test_cached_on_disk_and_reread_when_the_file_changes(self):
+        path = os.path.join(self.tmp.name, "m.gguf")
+        self.write(path, ["a"])
+        first = self.m.gguf_metadata(path)
+        self.assertTrue(os.path.isfile(self.m._header_cache_path()))
+        self.m.gguf_metadata.cache_clear()
+        with unittest.mock.patch.object(self.m, "_parse_gguf", side_effect=AssertionError("parsed again")):
+            self.assertEqual(self.m.gguf_metadata(path), first)
+        self.m.gguf_metadata.cache_clear()
+        self.write(path, ["a", "b", "c"])
+        os.utime(path, ns=(1, 1))
+        self.assertEqual(self.m.gguf_metadata(path), first)   # re-read: same keys, new stamp
+        self.assertEqual(json.load(open(self.m._header_cache_path()))[os.path.realpath(path)]["stamp"][1], 1)
+
+    def test_truncated_header_is_an_error(self):
+        path = os.path.join(self.tmp.name, "m.gguf")
+        self.write(path, ["a", "b"])
+        with open(path, "rb") as f:
+            data = f.read()
+        with open(path, "wb") as f:
+            f.write(data[:60])
+        with self.assertRaises(ValueError):
+            self.m.gguf_metadata(path)
+
+
+class EndpointPrefetch(unittest.TestCase):
+    """Hosted models pinned to an endpoint: every model's endpoint list is fetched at once, in parallel."""
+
+    def test_one_parallel_fetch_for_every_pinned_model(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = os.path.join(d, "ws")
+            tuieval(d, "init", ws)
+            with open(os.path.join(ws, "models.toml"), "a") as f:
+                f.write('\n[servers.hosted]\nurl = "http://127.0.0.1:9/v1"\npin_endpoint = true\n'
+                        '\n[servers.plain]\nurl = "http://127.0.0.1:9/v1"\n'
+                        + "".join(f'\n[[models]]\nlabel = "{l}"\nserver = "{s}"\nmodel = "{m}"\n'
+                                  for l, s, m in (("a", "hosted", "x/a"), ("b", "hosted", "x/b"),
+                                                  ("down", "hosted", "x/down"), ("p", "plain", "x/p"))))
+            code = textwrap.dedent("""
+                import json, threading, unittest.mock
+                from tuieval import engine
+                calls, lock = [], threading.Lock()
+                def fetch(server, model_id):
+                    with lock:
+                        calls.append(model_id)
+                    if model_id == "x/down":
+                        raise OSError("offline")
+                    return [{"tag": model_id + "/fp16", "quantization": "fp16", "status": 0}]
+                with unittest.mock.patch.object(engine, "fetch_endpoints", fetch):
+                    e = engine.Engine()
+                    tags = [(e.endpoint(e.model(l)) or {}).get("tag") for l in ("a", "b", "down", "p")]
+                print(json.dumps({"calls": sorted(calls), "tags": tags}))
+            """)
+            p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                               env=dict(os.environ, TUIEVAL_HOME=ws))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out["calls"], ["x/a", "x/b", "x/down"])   # once each, not "p" (not pinned)
+            self.assertEqual(out["tags"], ["x/a/fp16", "x/b/fp16", None, None])
 
 
 if __name__ == "__main__":
