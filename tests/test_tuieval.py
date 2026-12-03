@@ -4796,9 +4796,10 @@ class GgufHeader(unittest.TestCase):
 
 
 class EndpointPrefetch(unittest.TestCase):
-    """Hosted models pinned to an endpoint: every model's endpoint list is fetched at once, in parallel."""
+    """Hosted models pinned to an endpoint: every model's endpoint list is fetched at once, in parallel,
+    and kept for an hour."""
 
-    def test_one_parallel_fetch_for_every_pinned_model(self):
+    def test_one_parallel_fetch_for_every_pinned_model_then_cached(self):
         with tempfile.TemporaryDirectory() as d:
             ws = os.path.join(d, "ws")
             tuieval(d, "init", ws)
@@ -4823,12 +4824,28 @@ class EndpointPrefetch(unittest.TestCase):
                     tags = [(e.endpoint(e.model(l)) or {}).get("tag") for l in ("a", "b", "down", "p")]
                 print(json.dumps({"calls": sorted(calls), "tags": tags}))
             """)
+            cache = os.path.join(d, "cache")
             p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                               env=dict(os.environ, TUIEVAL_HOME=ws))
+                               env=dict(os.environ, TUIEVAL_HOME=ws, XDG_CACHE_HOME=cache))
             self.assertEqual(p.returncode, 0, p.stderr)
             out = json.loads(p.stdout)
             self.assertEqual(out["calls"], ["x/a", "x/b", "x/down"])   # once each, not "p" (not pinned)
             self.assertEqual(out["tags"], ["x/a/fp16", "x/b/fp16", None, None])
+
+            # a second command within the hour reuses the lists (the failed one is asked again);
+            # an expired cache is fetched again
+            again = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                                   env=dict(os.environ, TUIEVAL_HOME=ws, XDG_CACHE_HOME=cache))
+            self.assertEqual(json.loads(again.stdout)["calls"], ["x/down"], again.stderr)
+            path = os.path.join(cache, "tuieval", "endpoints.json")
+            with open(path) as f:
+                data = json.load(f)
+            self.assertEqual(sorted(k.split("|")[1] for k in data), ["x/a", "x/b"])
+            with open(path, "w") as f:
+                json.dump({k: dict(v, at=v["at"] - 3601) for k, v in data.items()}, f)
+            late = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                                  env=dict(os.environ, TUIEVAL_HOME=ws, XDG_CACHE_HOME=cache))
+            self.assertEqual(json.loads(late.stdout)["calls"], ["x/a", "x/b", "x/down"], late.stderr)
 
 
 if __name__ == "__main__":
