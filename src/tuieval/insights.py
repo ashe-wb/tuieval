@@ -140,14 +140,13 @@ def _heat(acc):
     return next(style for floor, style in HEAT if acc >= floor)
 
 
-def use_cases(rows, models, packs):
-    """packs: {name: Pack} (for use cases, their sections and question counts)."""
-    title = "Best model per use case"
+def use_case_scores(rows, models, packs):
+    """(use cases with answers, {(model, use case): (accuracy, share of its questions answered)},
+    {use case: (the best models, [(model, accuracy)] best first)}): the best among models that answered
+    most of a use case (COVERED)."""
     section_of = {u: sec for sec, ucs in verdict.sections(packs) for u in ucs}
     uc = {name: verdict.use_case_of(p) for name, p in packs.items()}
     groups = [u for u in section_of if any(uc.get(r["suite"]) == u for r in rows)]
-    if not groups:
-        return {"title": title, "lines": ["[dim]No results yet.[/dim]"], "actions": []}
     size = {g: sum(len(p.tests) for name, p in packs.items() if uc[name] == g) for g in groups}
     per = collections.defaultdict(lambda: collections.defaultdict(list))     # (model, use case) -> test -> oks
     for r in rows:
@@ -165,6 +164,16 @@ def use_cases(rows, models, packs):
         if full:
             top = max(full.values())
             best[g] = (sorted((m for m, a in full.items() if a == top)), sorted(full.items(), key=lambda x: -x[1]))
+    return groups, cell, best
+
+
+def use_cases(rows, models, packs):
+    """packs: {name: Pack} (for use cases, their sections and question counts)."""
+    title = "Best model per use case"
+    section_of = {u: sec for sec, ucs in verdict.sections(packs) for u in ucs}
+    groups, cell, best = use_case_scores(rows, models, packs)
+    if not groups:
+        return {"title": title, "lines": ["[dim]No results yet.[/dim]"], "actions": []}
     w = max(len(m) for m in models)
     short = {g: (g if len(g) <= CELL - 1 else f"{groups.index(g) + 1} {g[:CELL - 4]}…") for g in groups}
     spans, prev = [], None          # the section names over their use cases' columns
@@ -486,18 +495,17 @@ def _dur(secs):
 
 
 # ---------------------------------------------------------------- 7 next runs
-def next_runs(engine, models, ranking, limit=4, skip=(), ran_on=None):
-    """ranking: models best first (by the reference comparison, else accuracy). The Certify runs that
-    would settle the open verdicts of the strongest `limit` models, with their time."""
+def certify_plan(engine, models, ranking, limit=4, skip=(), ran_on=None, table=None):
+    """[(model, [(pack, answers left, seconds)])]: the Certify runs that would settle the open verdicts
+    of the strongest `limit` models (ranking: best first). table: verdict.readiness, when known."""
     from . import verdict
-    title = "Next runs"
-    table = verdict.readiness(engine, models, ran_on)
+    if table is None:
+        table = verdict.readiness(engine, models, ran_on)
     times = engine.answer_times()
     med = {l: {p: statistics.median(ts) for p, ts in pp.items() if ts} for l, pp in times.items()}
-    lines, actions, total = [], [], 0
-    shown = 0
+    out = []
     for m in ranking:
-        if m not in table or m in skip or shown >= limit:
+        if m not in table or m in skip or len(out) >= limit:
             continue
         todo = []
         for g, (v, packs) in table[m].items():
@@ -509,8 +517,18 @@ def next_runs(engine, models, ranking, limit=4, skip=(), ran_on=None):
                 spa = med.get(m, {}).get(name) or statistics.median(
                     [x[name] for x in med.values() if name in x] or [60.0])
                 todo.append((name, left, left * spa))
-        if not todo:
-            continue
+        if todo:
+            out.append((m, todo))
+    return out
+
+
+def next_runs(engine, models, ranking, limit=4, skip=(), ran_on=None):
+    """ranking: models best first (by the reference comparison, else accuracy). The Certify runs that
+    would settle the open verdicts of the strongest `limit` models, with their time."""
+    title = "Next runs"
+    lines, actions, total = [], [], 0
+    shown = 0
+    for m, todo in certify_plan(engine, models, ranking, limit, skip, ran_on):
         shown += 1
         answers, secs = sum(x[1] for x in todo), sum(x[2] for x in todo)
         label = ", ".join(engine.packs[n].label if n in engine.packs else n for n, *_ in todo)
@@ -538,16 +556,24 @@ def ranking(rows, models, ref, vs=None):
     return sorted(acc, key=lambda m: (key(m), m))
 
 
-def panels(rows, models, packs, ref=None, bases=None, by="tokens", engine=None, ran_on=None):
-    """All seven (the last needs the engine: verdicts and answer times). Models are shown best first."""
+def panels(rows, models, packs, ref=None, bases=None, by="tokens", engine=None, ran_on=None, names=None):
+    """All seven (the last needs the engine: verdicts and answer times). Models are shown best first.
+    names: {model: name to show} in the charts (e.g. trimmed to fit); Next runs keeps the full names."""
     vs = compare.vs_reference(rows, ref) if ref else None   # the slow part (bootstraps): once for both
     order = ranking(rows, models, ref, vs)
     order += [m for m in models if m not in order]
     hosted = {m["label"] for m in engine.cfg["models"] if engine.hosted(m)} if engine is not None else set()
+    full_order, full_ref = order, ref
+    if names:
+        n = lambda m: names.get(m, m)  # noqa: E731
+        rows = [dict(r, model=n(r["model"])) for r in rows]
+        order, ref, hosted = [n(m) for m in order], (n(ref) if ref else ref), {n(m) for m in hosted}
+        vs = [dict(x, model=n(x["model"])) for x in vs] if vs else vs
+        bases = {n(k): n(v) for k, v in (bases or {}).items()}
     out = [vs_reference(rows, order, ref, vs), use_cases(rows, order, packs), vs_base(rows, order, bases or {}, packs),
            failure_mix(rows, order), accuracy_cost(rows, order, by, hosted=hosted), question_health(rows, order)]
     if engine is not None:
-        out.append(next_runs(engine, order, order, skip={ref}, ran_on=ran_on))
+        out.append(next_runs(engine, full_order, full_order, skip={full_ref}, ran_on=ran_on))
     return out
 
 

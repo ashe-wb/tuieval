@@ -35,7 +35,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (Button, Checkbox, Collapsible, DataTable, Footer, Header, Input, Label, Log, OptionList,
-                             ProgressBar, RadioButton, RadioSet, Select, SelectionList, Static, TabbedContent,
+                             Digits, ProgressBar, RadioButton, RadioSet, Select, SelectionList, Static, TabbedContent,
                              TabPane, TextArea)
 from textual.widgets.option_list import Option
 from textual.widgets.selection_list import Selection
@@ -523,21 +523,43 @@ with the model's reasoning and answer as they stream, then recent results with t
   v  with several models at a time: stream the next one (k skips the one streaming)""",
     "ResultsScreen": """[b]Results[/b]
 
-  PTA index              parsimony (tokens), time and accuracy per model, a bar each: tokens and time
-                         as long as they took (shorter is better; 2.4× = 2.4 times the best), accuracy
-                         longer is better. Per-answer numbers, tok/s, TTFT and memory in the table.
-                         Results open here. Click a model's name to remove it from view (every tab).
-  Production readiness   one verdict per model and use case; the table says why and what to run next
-  Per question           every question, model by model (filters: pack, level, Models disagree)
-  Failures               every wrong answer with the grader's reason (filter: Models); enter opens it
-                         in full
+  Overview               the answer first: how many models are ready, undecided or blocked, the
+                         reference, the best model per use case, the strongest models' verdicts and the
+                         Certify runs that would settle them. Results open here; enter on a model
+                         opens it in Readiness.
+  Leaderboard            the PTA index as one ranked table: accuracy (longer is better), then tokens and
+                         time per answer (shorter is better; 2.4× = 2.4 times the best, ★ the best).
+                         ◆ marks the frontier: no other model is both more accurate and leaner.
+                         ✂ answers cut off at max_tokens (they count as wrong), ⚠ answers past the
+                         max_tokens sent (over budget), ×n answers per question (×1: one answer decides
+                         each result). Partial credit shows as Score when it differs. Click a model's
+                         name to hide it (every tab); "show which" lists the models not compared.
+  Insights               one card per question (who's worth keeping, best per use case, fine-tunes vs
+                         their base, why answers fail, accuracy vs cost, question health, next runs):
+                         its conclusion on top, the chart under it ("show all" unfolds a long one)
+  Readiness              one verdict per model and use case: ✓ pass, ✗ fail (n crit = critical
+                         failures), ◐ undecided, · not run, ⏱ too slow on this machine. The pane
+                         under it says why for the highlighted model; enter shows every pack and the
+                         p90 time per machine. PASS needs a Certify run with zero critical failures
+                         over enough trials and an accuracy lower bound that clears the pack's gate.
+  Per question           every question, model by model (filters: pack, level, Models disagree).
+                         A cell: result (passes/answers if repeated), median tokens, median seconds;
+                         bold = fewest tokens among passing answers, cut = hit max_tokens, over = ran
+                         past max_tokens (the provider didn't stop it), ◐ = pack unfinished (not in
+                         scores), dim seconds = hosted or another machine (tokens compare across
+                         machines, seconds don't). ×tokens = most / fewest tokens across models; ×n
+                         beside a model: answers per question (×1: one answer decides each result).
+                         Click a model's column name to sort by its tokens.
+  Failures               every wrong answer: a bar of the kinds of failure (click a kind to see only
+                         it), the list, and under it the highlighted one's whole reason and the end of
+                         its answer; enter opens it in full
 
 Click a column name to sort a table by it; click it again to reverse. Empty cells stay last.
 
 More in the terminal: tuieval compare (--pairwise: is a difference real), tuieval history,
 tuieval items (test quality).
 
-[b]Keys[/b]  esc back · ctrl+r refresh · w runs""",
+[b]Keys[/b]  esc back · ctrl+r refresh · w runs · i settings warnings in full""",
     "TuneScreen": """[b]Tuning speed flags[/b]
 
 tuieval tries speed-only server flags (batch sizes, flash attention, speculative decoding …) on this
@@ -2937,7 +2959,8 @@ class RunScreen(Screen):
 # ------------------------------------------------------------------ results
 class ResultsScreen(Screen):
     BINDINGS = [Binding("escape", "app.pop_screen", "Back"), Binding("q", "app.pop_screen", "Back", show=False),
-                Binding("w", "runs", "Runs"), Binding("ctrl+r", "refresh", "Refresh")]
+                Binding("w", "runs", "Runs"), Binding("ctrl+r", "refresh", "Refresh"),
+                Binding("i", "toggle_notes", "Notes", show=False)]
     SORTS = [("By token gap", "tokens"), ("By time gap", "secs"),
              ("By most tokens", "most"), ("By pack order", "order")]
 
@@ -2951,9 +2974,11 @@ class ResultsScreen(Screen):
                   ("Wrong", "wrong"), ("Cut off", "cut off"), ("No answer / format", "no answer / format"),
                   ("Code crashed or hung", "code crashed or hung"), ("Critical", "critical")]
 
-    READINESS_HELP = ("[dim]PASS needs a Certify run with zero critical failures over enough trials and an "
-                      "accuracy lower bound that clears the pack's gate (pack.toml). Screening can only FAIL "
-                      "or look promising.[/dim]")
+    READINESS_SHOW = [("All models", ""), ("Ready", "ready"), ("Blocked", "blocked"), ("Undecided", "undecided"),
+                      ("Not run", "not run")]
+    READINESS_LEGEND = ("[dim][bold green]✓[/] pass  [bold red]✗[/] fail (n crit: critical failures)  [yellow]◐[/] "
+                        "undecided  · not run  [bold red]⏱[/] too slow on this machine   ↑↓ details · enter: every "
+                        "pack · ? how verdicts work[/dim]")
 
     def __init__(self, results_dir=None, smoke_dir=None):
         """results_dir: which results to show (default: all of them, smoke runs excluded).
@@ -2972,8 +2997,25 @@ class ResultsScreen(Screen):
             yield Checkbox("Hosted from any machine", True, id="results-hosted-any")
             if self.smoke_dir:
                 yield Button("Show this Smoke run's results", id="toggle-smoke")
-        with TabbedContent(initial="tab-pta"):
-            with TabPane("PTA index", id="tab-pta"):
+        with TabbedContent(initial="tab-overview"):
+            with TabPane("Overview", id="tab-overview"):
+                with VerticalScroll(id="ov-body"):
+                    with Horizontal(id="ov-cards"):
+                        for kind, caption in (("ready", "pass at least one use case"),
+                                              ("undecided", "need more rounds to decide"),
+                                              ("blocked", "fail a use case, pass none")):
+                            with Vertical(id=f"ov-{kind}", classes=f"card card-{kind}"):
+                                yield Digits("-", id=f"ov-{kind}-n")
+                                yield Static(f"[dim]{caption}[/dim]")
+                        with Vertical(id="ov-reference", classes="card"):
+                            yield Static(id="ov-reference-text")
+                    yield Static("BEST PER USE CASE", classes="ov-heading")
+                    yield Static(id="ov-best")
+                    yield Static("READINESS AT A GLANCE", classes="ov-heading", id="ov-readiness-heading")
+                    yield DataTable(id="ov-readiness", zebra_stripes=True, cursor_type="row")
+                    yield Static("DO NEXT", classes="ov-heading", id="ov-next-heading")
+                    yield Static(id="ov-next")
+            with TabPane("Leaderboard", id="tab-pta"):
                 with Horizontal(id="pta-controls"):
                     yield Select([("All packs", "")], id="pta-pack", allow_blank=False, value="")
                     yield Select([("By accuracy", "accuracy"), ("By score", "score")], id="pta-sort",
@@ -2982,13 +3024,10 @@ class ResultsScreen(Screen):
                                  id="pta-min-score", allow_blank=False,
                                  value=getattr(self.app, "pta_min_score", pta.MIN_SCORE))
                     yield Button("Models: all", id="pta-models")
-                yield Static("[dim]P parsimony (tokens): tokens used, reasoning and answer. T time: total time. "
-                             "A accuracy: answers right. Verdicts and critical failures are in Production "
-                             "readiness.[/dim]")
                 yield Static(id="pta-note")
-                yield Static(id="pta-bars")
-                yield DataTable(id="pta", zebra_stripes=True, cursor_type="none")
+                yield DataTable(id="pta", zebra_stripes=True, cursor_type="cell")
                 yield Static(id="pta-left-out")
+                yield Static(id="pta-legend")
             with TabPane("Insights", id="tab-insights"):
                 with Horizontal(id="ins-controls"):
                     yield Select([], id="ins-ref", prompt="Reference model", allow_blank=True)
@@ -2997,14 +3036,14 @@ class ResultsScreen(Screen):
                     yield Button("Models: all", id="ins-models")
                 with VerticalScroll(id="ins-body"):
                     yield Static(id="ins-panels")
-            with TabPane("Production readiness"):
-                yield Static(id="readiness-short")
-                yield Static(self.READINESS_HELP, id="readiness-help")
-                yield DataTable(id="readiness", zebra_stripes=True)
-                yield Static("[b]Fast enough?[/b] [dim]p90 seconds per answer against the pack's limit, per machine: "
-                             "measured there, or projected from token counts and that machine's tuned speeds.[/dim]")
-                yield DataTable(id="latency", zebra_stripes=True)
-                yield DataTable(id="readiness-detail", zebra_stripes=True, cursor_type="row")
+            with TabPane("Readiness", id="tab-readiness"):
+                with Horizontal(id="readiness-controls"):
+                    yield Static(id="readiness-kpis")
+                    yield Select(self.READINESS_SHOW, id="readiness-show", allow_blank=False, value="")
+                yield Static(id="readiness-help")
+                yield DataTable(id="readiness", zebra_stripes=True, cursor_type="row")
+                yield Static(id="readiness-pane")
+                yield Static(self.READINESS_LEGEND, id="readiness-legend")
             with TabPane("Per question", id="tab-per-question"):
                 with Horizontal(id="pq-controls"):
                     yield Select([("All packs", "")], id="pq-pack", allow_blank=False, value="")
@@ -3024,8 +3063,10 @@ class ResultsScreen(Screen):
                     yield Button("Models: all", id="fail-models")
                     yield Select(self.FAIL_KINDS, id="fail-kind", allow_blank=False, value="")
                     yield Static(id="fail-count")
-                yield Static("[dim]Enter on a row shows the whole answer, its reasoning and what was checked.[/dim]")
+                yield Static(id="fail-bar")
+                yield Static(id="fail-legend")
                 yield DataTable(id="failures", zebra_stripes=True, cursor_type="row")
+                yield Static(id="fail-pane")
         yield Footer()
 
     def on_mount(self):
@@ -3095,6 +3136,8 @@ class ResultsScreen(Screen):
         if not paths:
             info.update("No results yet. Run an eval first." + banner)
             self.rows, self.infos = [], []
+            self.readiness_table = {}
+            self.fill_overview()
             self.fill_per_question()
             self.fill_pta()
             return
@@ -3102,17 +3145,37 @@ class ResultsScreen(Screen):
         rows, self.partial_rows = self.machine_filter(rows, self.partial_rows)
         notes = compare.settings_notes(infos)
         smoke = os.path.abspath(results_dir) != os.path.abspath(self.app.engine.results_dir)
-        info.update(f"{len(paths)} {'Smoke ' if smoke else ''}result files in {os.path.relpath(results_dir)}/" + banner
-                    + "".join(f"\n[yellow]⚠ {n}[/yellow]" for n in notes))
+        self.info_text = (f"{len(paths)} {'Smoke ' if smoke else ''}result files in {os.path.relpath(results_dir)}/",
+                          banner, notes)
+        self.show_info()
         self.rows, self.infos = rows, infos
         self.fill_failures()
         self.fill_per_question()
         self.fill_pta()
         self.fill_readiness(results_dir)
+        self.fill_overview()
         self.insights_stale = True
         if self.query_one(TabbedContent).active == "tab-insights":
             self.fill_insights()
         self.sort_tables()
+
+    def show_info(self):
+        """The line over the tabs: where the results are from and, folded to one line, the warnings about
+        them (i shows them in full)."""
+        head, banner, notes = getattr(self, "info_text", ("", "", []))
+        open_ = getattr(self.app, "results_notes_open", False)
+        text = head
+        if notes and open_:
+            text += "".join(f"\n[yellow]⚠ {rich_escape(n)}[/yellow]" for n in notes) + "  [dim](i hides)[/dim]"
+        elif notes:
+            first = notes[0].split(":")[0]
+            more = f" and {len(notes) - 1} more" if len(notes) > 1 else ""
+            text += f"   [yellow]⚠ {rich_escape(first)}{more}[/yellow] [dim](i shows)[/dim]"
+        self.query_one("#results-info", Static).update(text + banner)
+
+    def action_toggle_notes(self):
+        self.app.results_notes_open = not getattr(self.app, "results_notes_open", False)
+        self.show_info()
 
     def ran_on(self):
         """(machine, hosted_any) picked under Machine, or None for every machine (kept for the session)."""
@@ -3156,7 +3219,6 @@ class ResultsScreen(Screen):
         from . import insights
         f = self.query_one("#failures", DataTable)
         f.clear(columns=True)
-        f.add_columns("Model", "Level", "Test", "Answered", "Kind", "Reason")
         every = {r["model"] for r in self.rows}
         chosen = {m for m in self.app.pq_models if m in every}
         wanted = self.query_one("#fail-kind", Select).value or ""
@@ -3165,20 +3227,80 @@ class ResultsScreen(Screen):
         # compare.failures lists the failed rows in order, so they line up with fail_rows
         self.fail_rows = [r for r in rows if not r["ok"]]
         colors = {k: c for k, c, _ in insights.KINDS}
-        for i, (model, test, reason, level) in enumerate(compare.failures(rows)):
+        listed = compare.failures(rows)
+        # fit the window: model names trimmed in the middle, tests cut at the end, the reason gets the rest
+        # (the pane under the table has it in full)
+        models = sorted({m for m, *_ in listed})
+        names = trim_names(models, 30)
+        if max((cell_len(n) for n in names), default=0) > 36:   # too alike to trim apart: the pane has them in full
+            names = [mid_trim(m, 36) for m in models]
+        short = dict(zip(models, names))
+        test_w = min(36, max((len(t) for _, t, *_ in listed), default=4))
+        model_w = max((cell_len(n) for n in short.values()), default=5)
+        room = (self.size.width or self.app.size.width) - 4
+        reason_w = max(16, room - (model_w + 6 + test_w + 10 + 18) - 2 * 6)
+        f.add_column("Model", width=max(5, model_w))
+        f.add_column("Level", width=6)
+        f.add_column("Test", width=max(4, test_w))
+        f.add_column("Answered", width=10)
+        f.add_column("Kind", width=18)
+        f.add_column("Reason", width=reason_w)
+        for i, (model, test, reason, level) in enumerate(listed):
             r = self.fail_rows[i]
             when = dates.day(dates.answered_at(r.get("raw") or {}))
             k = insights.kind(r)
             checks = compare.checks_passed(r)
             label = f"{k} {checks[0]}/{checks[1]}" if checks and k in ("near miss", "partly right", "wrong") else k
-            f.add_row(model, diff_badge(level), rich_escape(test), when, f"[{colors[k]}]{label}[/]",
-                      rich_escape(reason[:130]), key=str(i))
+            test = test if len(test) <= test_w else test[:test_w - 1] + "…"
+            reason = " ".join(reason.split())
+            reason = reason if len(reason) <= reason_w else reason[:reason_w - 1] + "…"
+            f.add_row(rich_escape(short[model]), diff_badge(level), rich_escape(test), when, f"[{colors[k]}]{label}[/]",
+                      rich_escape(reason), key=str(i))
         self.query_one("#fail-models", Button).label = self.models_label(chosen)
+        from . import dashboard
+        every_fail = collections.Counter(insights.kind(r) for r in self.rows
+                                         if not r["ok"] and (not chosen or r["model"] in chosen))
+        bar, legend = dashboard.kind_bar(every_fail, [k for k in insights.KINDS if k[0] != "right"],
+                                         max(20, (self.size.width or self.app.size.width) - 4), wanted,
+                                         action="screen.fail_kind")
+        self.query_one("#fail-bar", Static).update(bar)
+        self.query_one("#fail-legend", Static).update(legend)
+        pane = self.query_one("#fail-pane", Static)
+        pane.display = bool(self.fail_rows)
+        if self.fail_rows:
+            self.show_failure(f.coordinate_to_cell_key((0, 0)).row_key.value if f.row_count else None)
         n = len(self.fail_rows)
         self.query_one("#fail-count", Static).update(
             f"{n} {'' if not wanted else wanted + ' '}failure{'s' * (n != 1)}"
             + (f" of {len(chosen)} model{'s' * (len(chosen) != 1)}" if chosen else ""))
         self.sort_table(f)
+
+    def action_fail_kind(self, kind):
+        """A click on a kind under the bar: show only that kind ('' every kind)."""
+        self.query_one("#fail-kind", Select).value = kind
+
+    def show_failure(self, key):
+        """The pane under Failures: the highlighted failure's test, model and checks, the grader's whole
+        reason and the end of the answer."""
+        pane = self.query_one("#fail-pane", Static)
+        if key is None or not 0 <= int(key) < len(self.fail_rows):
+            return
+        r = self.fail_rows[int(key)]
+        checks = compare.checks_passed(r)
+        pane.border_title = rich_escape(f"{r['test']} · {r['model']}" + (f" · {checks[0]} of {checks[1]} checks"
+                                                                          if checks else ""))
+        answer = " ".join((r.get("output") or "").split())
+        tail = ("…" + answer[-240:]) if len(answer) > 240 else answer
+        reason = " ".join((r.get("reason") or "").split())
+        reason = reason if len(reason) <= 360 else reason[:359] + "…"
+        pane.update(f"{rich_escape(reason)}\n"
+                    + (f"[dim]answer:[/dim] {rich_escape(tail)}\n" if tail else "")
+                    + "[dim]enter: the whole answer, its reasoning and what was checked[/dim]")
+
+    @on(DataTable.RowHighlighted, "#failures")
+    def failure_highlighted(self, event):
+        if event.row_key is not None:
+            self.show_failure(event.row_key.value)
 
     @on(Select.Changed, "#fail-kind")
     def fail_kind_changed(self):
@@ -3274,6 +3396,7 @@ class ResultsScreen(Screen):
         self.call_after_refresh(self.fill_per_question)
         self.call_after_refresh(self.fill_pta)
         self.call_after_refresh(self.fill_failures)
+        self.call_after_refresh(self.fill_overview)
         self.insights_stale = True
         if self.query_one(TabbedContent).active == "tab-insights":
             self.call_after_refresh(self.fill_insights)
@@ -3325,6 +3448,10 @@ class ResultsScreen(Screen):
         rows = [r for r in self.rows if r.get("path") not in self.superseded]
         body = self.query_one("#ins-panels", Static)
         if not rows:
+            for old in getattr(self, "ins_cards", []):
+                old[0].remove()
+            self.ins_cards = []
+            body.display = True
             body.update("No finished results yet.")
             return
         sel = self.query_one("#ins-ref", Select)
@@ -3345,9 +3472,42 @@ class ResultsScreen(Screen):
         main = os.path.abspath(self.results_dir or e.results_dir) == os.path.abspath(e.results_dir)
         bases = {m["label"]: m["base"] for m in e.cfg["models"] if m.get("base")}
         by = self.query_one("#ins-cost", Select).value or "tokens"
+        width = self.size.width or self.app.size.width
+        names = dict(zip(models, trim_names(models, max(20, min(48, width - 88)))))   # charts fit the cards
         out = insights.panels(rows, models, e.packs, ref, bases, by, engine=e if main else None,
-                              ran_on=self.ran_on())
-        body.update("\n\n".join(insights.render(p, i) for i, p in enumerate(out, 1)))
+                              ran_on=self.ran_on(), names=names)
+        body.update("")
+        body.display = False
+        self.ins_panels = out
+        # one card per panel; the cards are kept and refilled (a removed widget goes only later)
+        cards = getattr(self, "ins_cards", [])   # [(card, headline, chart, more)]
+        while len(cards) > len(out):
+            cards.pop()[0].remove()
+        new = []
+        for _ in range(len(out) - len(cards)):
+            parts = (Static(classes="ins-head"), Static(classes="ins-chart"), Static(classes="ins-more"))
+            new.append((Vertical(*parts, classes="ins-card"), *parts))
+        if new:
+            self.query_one("#ins-body", VerticalScroll).mount_all([c[0] for c in new])
+        self.ins_cards = cards + new
+        for i, p in enumerate(out):
+            self.ins_cards[i][0].border_title = f"{i + 1}  {p['title']}"
+            self.render_insight(i)
+
+    def render_insight(self, i):
+        from . import dashboard
+        p = self.ins_panels[i]
+        open_ = p["title"] in getattr(self.app, "ins_open", set())
+        for w, text in zip(self.ins_cards[i][1:], dashboard.insight_card(p, i, open_, action="screen.ins_toggle")):
+            w.update(text)
+            w.display = bool(text)
+
+    def action_ins_toggle(self, i):
+        """Show a card's whole chart, or fold it again (kept for the session)."""
+        opened = getattr(self.app, "ins_open", set())
+        title = self.ins_panels[i]["title"]
+        self.app.ins_open = opened ^ {title}
+        self.render_insight(i)
 
     @on(Select.Changed, "#pta-min-score")
     def pta_min_score_changed(self, event):
@@ -3408,7 +3568,7 @@ class ResultsScreen(Screen):
     def fill_pta(self):
         """The PTA index (pta.py) of the picked models (Models button, shared with Per question) on
         the finished results, over the questions all of them answered."""
-        from . import pta
+        from . import dashboard, pta
         e = self.app.engine
         rows = [r for r in self.rows if r.get("path") not in self.superseded]
         packs = sorted({r["suite"] for r in rows})
@@ -3429,8 +3589,9 @@ class ResultsScreen(Screen):
         t.clear(columns=True)
         if not present:
             self.query_one("#pta-note", Static).update("No finished results to compare yet.")
-            self.query_one("#pta-bars", Static).update("")
             self.query_one("#pta-left-out", Static).update("")
+            self.query_one("#pta-legend", Static).update("")
+            self.pta_shown = False
             return
         # none picked: every model with enough answers and score (pta.index leaves out the rest, and says so).
         # The models a pack picked (all that answered it) aren't a pick by hand: the minimum score applies to them
@@ -3440,27 +3601,71 @@ class ResultsScreen(Screen):
                            self.query_one("#pta-sort", Select).value or "accuracy",
                            self.query_one("#pta-min-score", Select).value or 0, score_models=by_pack)
         result["ran_on"] = self.ran_on()
-        self.query_one("#pta-note", Static).update(pta.scope_note(result, sorted(present)))
         self.pta_result = result
+        k = len(result["models"])
+        self.query_one("#pta-note", Static).update(
+            f"[b]Compared on the {result['questions']} questions all {k} model{'s' * (k != 1)} answered[/b]"
+            f"{rich_escape(compare.ran_on_note(*(result['ran_on'] or (None,))))}"
+            "[dim]  · ranked by accuracy; tokens and time per answer, shorter is better · ? explains[/dim]"
+            if result["questions"] else rich_escape(pta.scope_note(result, sorted(present))))
         removed = [m for m in self.pta_removed_now() if m in present]
-        self.query_one("#pta-bars", Static).update(
-            "\n".join(pta.bars(result, click="screen.pta_remove")
-                      + ([f"\n[dim]Click a name to remove it. Removed:[/dim] "
-                          + "  ".join(f"[@click=screen.pta_restore({self.pta_removed_now().index(m)})]{rich_escape(m)}[/]"
-                                      for m in removed)
-                          + "  [dim]·[/dim]  [@click=screen.pta_restore_all]show all[/]"] if removed
-                         else ["\n[dim]Click a name to remove it from view.[/dim]"]))
-            if result["questions"] else "")
-        self.query_one("#pta-left-out", Static).update(
-            "\n".join(f"[dim]{rich_escape(line)}[/dim]" for line in pta.left_out_lines(result)))
-        header, table = pta.table(result)
-        self.pta_shown = bool(table)    # to refit on resize
-        if table:
-            table = fit_first_column(header, table, (self.size.width or self.app.size.width) - 3)
-        for i, h in enumerate(header):   # sized to the contents: added before the rows, a column keeps its header's width
-            t.add_column(h, width=max(len(h), *(len(r[i]) for r in table)) if table else None)
-        t.add_rows(table)
+        lines = pta.left_out_lines(result)
+        if getattr(self.app, "pta_left_out_open", False) or not lines:
+            notes = [f"[dim]{rich_escape(line)}[/dim]" for line in lines]
+            if lines:
+                notes.append("[@click=screen.pta_left_out]fold[/]")
+        else:
+            counts = []
+            if result["left_out"]:
+                counts.append(f"{len(result['left_out'])} with too few answers")
+            if result.get("low_score"):
+                counts.append(f"{len(result['low_score'])} scoring under {result.get('min_score', pta.MIN_SCORE):g}%")
+            if result["no_answers"]:
+                counts.append(f"{len(result['no_answers'])} with only server errors")
+            shared = sum(bool(x["alongside"]) for x in result["models"])
+            if shared:
+                counts.append(f"{shared} ran alongside other models")
+            notes = [f"[dim]Not compared: {', '.join(counts)}.[/dim] [@click=screen.pta_left_out]show which[/]"
+                     if counts else f"[dim]{rich_escape(lines[0])}[/dim]"]
+        if removed:
+            notes.insert(0, "[dim]Hidden:[/dim] " + "  ".join(
+                f"[@click=screen.pta_restore({self.pta_removed_now().index(m)})]{rich_escape(m)} ✕[/]" for m in removed)
+                + "  [dim]·[/dim]  [@click=screen.pta_restore_all]show all[/]")
+        self.query_one("#pta-left-out", Static).update("\n".join(notes))
+        self.query_one("#pta-legend", Static).update(dashboard.LEADERBOARD_LEGEND if result["questions"] else "")
+        self.pta_shown = bool(result["models"]) and bool(result["questions"])    # to refit on resize
+        if not self.pta_shown:
+            return
+        room = (self.size.width or self.app.size.width) - 3
+        wide = room >= 150
+        header, table = dashboard.leaderboard(result, wide=wide)
+        # the model column takes what the others leave (names trimmed in the middle, the ×n kept)
+        widths = [max(cell_len(h), *(Text.from_markup(r[i][0]).cell_len for r in table)) for i, h in enumerate(header)]
+        name_room = max(20, room - sum(w + 2 for i, w in enumerate(widths) if i != 1) - 2)
+        models = [x["model"] for x in result["models"]]
+        tag_w = max(len(pta.repeats(x)) + 1 if x.get("repeats") else 0 for x in result["models"])
+        header, table = dashboard.leaderboard(result, wide=wide,
+                                              names=dict(zip(models, trim_names(models, max(12, name_room - tag_w)))))
+        for i, h in enumerate(header):
+            w = max(cell_len(h), *(Text.from_markup(r[i][0]).cell_len for r in table))
+            t.add_column(h, width=w, key=h)
+        for model, row in zip(models, table):
+            t.add_row(*[sort_cell(markup, value) for markup, value in row], key=model)
         self.sort_table(t)
+
+    def action_pta_left_out(self):
+        self.app.pta_left_out_open = not getattr(self.app, "pta_left_out_open", False)
+        self.fill_pta()
+
+    @on(DataTable.CellSelected, "#pta")
+    def pta_cell_selected(self, event):
+        """A click (or enter) on a model's name in the Leaderboard hides it from every tab."""
+        if event.coordinate.column != 1:
+            return
+        shown = [x["model"] for x in getattr(self, "pta_result", {}).get("models", [])]
+        model = event.cell_key.row_key.value
+        if model in shown:
+            self.action_pta_remove(shown.index(model))
 
     def fill_per_question(self):
         # a pack being rerun under new questions or settings: its old result file is on its way out,
@@ -3536,13 +3741,9 @@ class ResultsScreen(Screen):
         self.sort_table(table)
         self.sort_table(self.query_one("#pq-summary", DataTable))
         self.query_one("#pq-legend", Static).update(
-            f"[dim]{len(tests)} questions. Each cell: result (passes/answers if repeated), median tokens, median seconds. "
-            "[green]bold[/green] = fewest tokens among passing answers · [red]cut[/red] = hit max_tokens · "
-            "[yellow]over[/yellow] = ran past max_tokens (the provider didn't stop it) · "
-            "◐ = pack unfinished (not in scores) · dim seconds = hosted, or measured on another machine; tokens compare "
-            "across machines, seconds don't. ×tokens = most / fewest tokens across models. ×n beside a model: answers "
-            "per question (×1: one answer decides each result, the roughest). Enter on a cell opens the "
-            "answers. Click a column name to sort by it (a model's column: by its tokens).[/dim]" + ("\n[yellow]Left out, being rerun with other questions or settings: " + ", ".join(
+            f"[dim]{len(tests)} questions · cell: result, median tokens, seconds · [/dim][green]bold[/green][dim] fewest "
+            "tokens · [/dim][red]cut[/red][dim] hit max_tokens · [/dim][yellow]over[/yellow][dim] ran past it · ◐ pack "
+            "unfinished · ×n answers per question · enter: the answers · ? more[/dim]" + ("\n[yellow]Left out, being rerun with other questions or settings: " + ", ".join(
                 f"{os.path.basename(os.path.dirname(p))} · {os.path.basename(p)[:-5]}" for p in sorted(self.superseded))
                 + ". Only the new run's answers (◐) are shown for these.[/yellow]" if self.superseded else ""))
 
@@ -3553,6 +3754,9 @@ class ResultsScreen(Screen):
             self.sort_table(self.query_one("#pq-summary", DataTable))
         if getattr(self, "pta_shown", False):
             self.fill_pta()
+        if getattr(self, "readiness_table", None):
+            self.render_readiness()
+            self.sort_table(self.query_one("#readiness", DataTable))
 
     def fill_pq_summary(self, tests, models):
         """One row per shown model over the questions they ALL answered, so totals compare fairly;
@@ -3668,65 +3872,235 @@ class ResultsScreen(Screen):
             return
         self.app.push_screen(AnswerScreen(entries, what="repeat"))
 
-    def fill_readiness(self, results_dir):
-        style = {"PASS": "bold green", "FAIL": "bold red", "INCONCLUSIVE": "yellow", "NO DATA": "dim"}
+    def fill_overview(self):
+        """The first tab, answer first: how many models are ready / undecided / blocked, the reference,
+        the best model per use case, the strongest models' verdicts and the runs that settle them."""
+        from . import dashboard, insights
+        e = self.app.engine
+        for k, title in (("ready", "✓ Ready"), ("undecided", "◐ Undecided"), ("blocked", "✗ Blocked"),
+                         ("reference", "Reference")):
+            self.query_one(f"#ov-{k}").border_title = title
+        digits = {k: self.query_one(f"#ov-{k}-n", Digits) for k in ("ready", "undecided", "blocked")}
+        ref_text = self.query_one("#ov-reference-text", Static)
+        rows = [r for r in self.rows if r.get("path") not in self.superseded and not r.get("error")]
+        glance = self.query_one("#ov-readiness", DataTable)
+        glance.clear(columns=True)
+        if not rows:
+            for d in digits.values():
+                d.update("-")
+            ref_text.update("[dim]-[/dim]")
+            self.query_one("#ov-best", Static).update("  [dim]No finished results yet: run something from Setup.[/dim]")
+            self.query_one("#ov-next", Static).update("")
+            return
+        picked = {m for m in self.app.pq_models if any(r["model"] == m for r in rows)}
+        rows, models = insights.prepare(rows, picked)
+        table = {l: g for l, g in getattr(self, "readiness_table", {}).items() if not picked or l in picked}
+        counts = dashboard.kpis(table)
+        for k, d in digits.items():
+            d.update(str(counts[k]) if table else "-")   # smoke results: no verdicts
+        wanted = getattr(self.app, "insights_ref", None) or e.cfg["defaults"].get("reference")
+        ref = insights.default_reference(rows, models, wanted)
+        if ref:
+            mine = [r for r in rows if r["model"] == ref]
+            acc = sum(r["ok"] for r in mine) / len(mine)
+            room = max(12, (self.size.width or self.app.size.width) // 4 - 6)
+            ref_text.update(f"[b]{rich_escape(mid_trim(ref, room))}[/b]\n[b]{100 * acc:.1f}%[/b] right\n"
+                            f"[dim]{len({r['test'] for r in mine})} questions answered[/dim]")
+        groups, cell, best = insights.use_case_scores(rows, models, e.packs)
+        todo = {}
+        for g in groups:
+            if g not in best:
+                names = [n for n, p in e.packs.items() if verdict.use_case_of(p) == g]
+                todo[g] = "run " + ", ".join(names[:3]) + (" …" if len(names) > 3 else "")
+        width = self.size.width or self.app.size.width
+        name_w = max(24, min(44, width - 80))
+        lines = dashboard.best_lines(groups, cell, best, trim_names, name_w=name_w, todo=todo)
+        self.query_one("#ov-best", Static).update("\n".join(lines) or "  [dim]No use cases with answers yet.[/dim]")
+        # the strongest models' verdicts, glyphs only (enter: the model in Readiness)
+        self.query_one("#ov-readiness-heading", Static).display = glance.display = bool(table)
+        if table:
+            ucs = getattr(self, "readiness_groups", [])
+            top = sorted(table, key=lambda l: (dashboard.model_rank(table[l]), l))[:8]   # strongest first
+            names = trim_names(top, max(24, width - 4 - 11 * len(ucs) - 4))
+            glance.add_columns("Model", *ucs)
+            for label, name in zip(top, names):
+                glance.add_row(rich_escape(name), *[f"[{dashboard.STYLE[v.status]}]{dashboard.GLYPH[v.status]}[/]" if v
+                                                    else "[dim]·[/dim]"
+                                                    for v in (table[label].get(g, (None, {}))[0] for g in ucs)],
+                               key=label)
+        plan = insights.certify_plan(e, list(table), insights.ranking(rows, models, None), limit=3, table=table) \
+            if table else []
+        nxt = dashboard.next_lines(plan, lambda n: e.packs[n].label if n in e.packs else n)
+        self.query_one("#ov-next-heading", Static).display = bool(nxt)
+        self.query_one("#ov-next", Static).update("\n".join(nxt))
+
+    @on(DataTable.RowSelected, "#ov-readiness")
+    def overview_selected(self, event):
+        """Enter on a model in the Overview: its verdicts in full, in Readiness."""
+        label = event.row_key.value
+        self.query_one(TabbedContent).active = "tab-readiness"
         matrix = self.query_one("#readiness", DataTable)
-        detail = self.query_one("#readiness-detail", DataTable)
+        try:
+            matrix.move_cursor(row=matrix.get_row_index(label))
+        except Exception:   # filtered out by Show: the matrix stays where it is
+            pass
+        matrix.focus()
+
+    def fill_readiness(self, results_dir):
+        """One row per model, one glyph cell per use case (dashboard.status_cell), a KPI line above and,
+        below, what the highlighted model's verdicts rest on. Enter opens every pack's verdict."""
+        from . import dashboard
+        matrix = self.query_one("#readiness", DataTable)
         help_text = self.query_one("#readiness-help", Static)
+        pane = self.query_one("#readiness-pane", Static)
+        matrix.clear(columns=True)
+        self.readiness_table = {}
         if os.path.abspath(results_dir) != os.path.abspath(self.app.engine.results_dir):
             help_text.update("[yellow]These are smoke-test results; they don't count toward production readiness."
                              "[/yellow]")
+            help_text.display = True
+            self.query_one("#readiness-kpis", Static).update("")
+            pane.display = False
             return
-        ran_on = self.ran_on()
-        help_text.update(self.READINESS_HELP + (f"\n[yellow]Verdicts from the answers{compare.ran_on_note(*ran_on)} "
-                                                "only: with fewer answers a verdict can differ from all machines'.[/yellow]"
-                                                if ran_on else ""))
-        table = verdict.readiness(self.app.engine, None, ran_on)
-        short = ["[b]In short[/b]"]   # one line per model; what to run next is in the table below
-        for label, sentence, todo in verdict.plain_summary(table):
-            short.append(f"  [b]{rich_escape(label)}[/b]: {rich_escape(sentence)}")
-        if any("Certify" in what for _, _, todo in verdict.plain_summary(table) for _, what, _ in todo):
-            short.append("  [dim]To run Certify: in Setup tick the model and pack, choose Certify, press s.[/dim]")
-        self.query_one("#readiness-short", Static).update("\n".join(short) if table else
-                                                          "[dim]No verdicts yet: run something from Setup.[/dim]")
-        present = {g for t in table.values() for g in t}
-        section_of = {u: sec for sec, ucs in verdict.sections(self.app.engine.packs) for u in ucs}
-        groups = [u for u in use_case_order(self.app.engine) if u in present] + sorted(present - set(section_of))
-        # two header lines: the section over its first use case, then the use case
+        e, ran_on = self.app.engine, self.ran_on()
+        help_text.update(f"[yellow]Verdicts from the answers{compare.ran_on_note(*ran_on)} only: with fewer answers "
+                         "a verdict can differ from all machines'.[/yellow]" if ran_on else "")
+        help_text.display = bool(ran_on)
+        table = verdict.readiness(e, None, ran_on)
+        table = {l: g for l, g in table.items() if any(v.status != "NO DATA" for v, _ in g.values())} or table
+        self.readiness_table = table
+        self.readiness_lat = verdict.latency_table(e, None, table, ran_on)
+        self.readiness_here = e.machine().id
+        show = self.query_one("#readiness-show", Select).value or ""
+        self.query_one("#readiness-kpis", Static).update(dashboard.kpi_line(dashboard.kpis(table), show)
+                                                         if table else "[dim]No verdicts yet: run something from Setup.[/dim]")
+        present = {g for t in table.values() for g, (v, _) in t.items() if v.status != "NO DATA"}
+        section_of = {u: sec for sec, ucs in verdict.sections(e.packs) for u in ucs}
+        self.readiness_groups = [u for u in use_case_order(e) if u in present] + sorted(present - set(section_of))
+        self.readiness_sections = section_of
+        self.render_readiness()
+
+    def render_readiness(self):
+        """The matrix from the verdicts fill_readiness worked out (again on a resize: names are trimmed
+        to fit, so every use case stays in view)."""
+        from . import dashboard
+        matrix = self.query_one("#readiness", DataTable)
+        pane = self.query_one("#readiness-pane", Static)
+        table, groups = self.readiness_table, self.readiness_groups
+        cursor = matrix.cursor_row
+        matrix.clear(columns=True)
+        show = self.query_one("#readiness-show", Select).value or ""
+        # two header lines: the section over its first use case (unless it's the same name), then the use case
         matrix.header_height = 2
         heads, prev = [], None
         for g in groups:
-            sec = section_of.get(g, "")
-            heads.append(Text(f"{sec.upper() if sec != prev else ''}\n{g}", style="bold"))
+            sec = self.readiness_sections.get(g, "")
+            top = sec.upper() if sec != prev and sec.casefold() != g.casefold() else ""
+            heads.append(Text(f"{top}\n{g}", style="bold"))
             prev = sec
+        order = [l for l in sorted(table, key=lambda l: (dashboard.model_rank(table[l]), l))
+                 if not show or dashboard.state(table[l]) == show]
+        rows = []
+        for label in order:
+            gs, cells = table[label], []
+            for g in groups:
+                v, packs = gs.get(g, (None, {}))
+                lat = self.readiness_lat.get(label, {}).get(g, {}).get(self.readiness_here)
+                slow = lat is not None and lat.status in ("TOO SLOW", "DOESN'T FIT")
+                cells.append(sort_cell(dashboard.status_cell(v, packs, slow), dashboard.cell_rank(v, packs)))
+            rows.append(cells)
+        cell_w = [max([cell_len(g), 6] + [c[i].cell_len for c in rows]) for i, g in enumerate(groups)]
+        room = (self.size.width or self.app.size.width) - 4
+        names = trim_names(order, max(20, room - sum(w + 2 for w in cell_w) - 2))
         matrix.add_columns(Text("\nModel", style="bold"), *heads)
-        detail.add_columns("Model", "Section", "Use case", "Pack", "Verdict", "Answers right", "Answered", "Why")
-        right = collections.Counter((r["model"], r["suite"]) for r in self.rows if r["ok"])
-        answered = collections.Counter((r["model"], r["suite"]) for r in self.rows)
+        for label, name, cells in zip(order, names, rows):
+            matrix.add_row(rich_escape(name), *cells, key=label)
+        pane.display = matrix.row_count > 0
+        if matrix.row_count:
+            row = min(max(cursor, 0), matrix.row_count - 1)
+            matrix.move_cursor(row=row)
+            self.show_readiness(matrix.coordinate_to_cell_key((row, 0)).row_key.value)
+
+    def show_readiness(self, label):
+        """The detail pane: one line per use case of this model (what its verdict rests on, what blocks or
+        decides it), with p90 time on this machine."""
+        from . import dashboard
+        gs = getattr(self, "readiness_table", {}).get(label)
+        pane = self.query_one("#readiness-pane", Static)
+        if gs is None:
+            return
+        lat = getattr(self, "readiness_lat", {}).get(label, {})
+        width = max([len(g) for g in self.readiness_groups] + [8])
+        ran = [g for g in self.readiness_groups if g in gs and gs[g][0].status != "NO DATA"]
+        lines = [dashboard.detail_line(g, *gs[g], latency=lat.get(g, {}).get(self.readiness_here), width=width)
+                 for g in ran]
+        if len(ran) < len(self.readiness_groups):
+            lines.append(f"[dim] {'Not run'.ljust(width)}   {', '.join(g for g in self.readiness_groups if g not in ran)}[/dim]")
+        answered = [dates.answered_at(r.get("raw") or {}) for r in self.rows if r["model"] == label]
+        span = dates.span(answered) if answered else ""
+        lines.append(f"[dim] {'Answered ' + span + ' · ' if span else ''}enter: every pack's verdict[/dim]")
+        pane.update("\n".join(lines))
+        pane.border_title = rich_escape(dashboard.detail_title(label, gs))
+
+    @on(DataTable.RowHighlighted, "#readiness")
+    def readiness_highlighted(self, event):
+        if event.row_key is not None and event.row_key.value is not None:
+            self.show_readiness(event.row_key.value)
+
+    @on(DataTable.RowSelected, "#readiness")
+    def readiness_selected(self, event):
+        label = event.row_key.value
+        if label in getattr(self, "readiness_table", {}):
+            self.app.push_screen(ReadinessDetailScreen(label, self.readiness_table[label], self.readiness_lat.get(label, {}),
+                                                       self.rows, self.readiness_groups))
+
+    @on(Select.Changed, "#readiness-show")
+    def readiness_show_changed(self):
+        if getattr(self, "readiness_table", None):
+            from . import dashboard
+            self.query_one("#readiness-kpis", Static).update(
+                dashboard.kpi_line(dashboard.kpis(self.readiness_table), self.query_one("#readiness-show", Select).value or ""))
+            self.render_readiness()
+            self.sort_table(self.query_one("#readiness", DataTable))
+
+
+class ReadinessDetailScreen(ModalScreen):
+    """Every pack's verdict for one model (why, answers right, when) and its p90 time per machine."""
+    BINDINGS = [Binding("escape", "app.pop_screen", "Close"), Binding("q", "app.pop_screen", "Close", show=False)]
+
+    def __init__(self, label, use_cases, latency, rows, groups):
+        super().__init__()
+        self.label, self.use_cases, self.latency, self.rows, self.groups = label, use_cases, latency, rows, groups
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog", classes="wide"):
+            yield Static(f"[b]{rich_escape(self.label)}[/b] [dim]· every pack · esc closes[/dim]")
+            yield DataTable(id="readiness-packs", zebra_stripes=True, cursor_type="row")
+            yield Static("[b]Fast enough?[/b] [dim]p90 seconds per answer against the pack's limit, per machine: "
+                         "measured there, or projected from token counts and that machine's tuned speeds.[/dim]")
+            yield DataTable(id="readiness-latency", zebra_stripes=True, cursor_type="none")
+
+    def on_mount(self):
+        from . import dashboard
+        t = self.query_one("#readiness-packs", DataTable)
+        t.add_columns("Use case", "Pack", "Verdict", "Answers right", "Answered", "Why")
+        right = collections.Counter(r["suite"] for r in self.rows if r["model"] == self.label and r["ok"])
+        answered = collections.Counter(r["suite"] for r in self.rows if r["model"] == self.label)
         when = collections.defaultdict(list)
         for r in self.rows:
-            when[(r["model"], r["suite"])].append(dates.answered_at(r.get("raw") or {}))
-        lat = verdict.latency_table(self.app.engine, None, table, ran_on)
-        machine_ids = [mc.id for mc in self.app.engine.machines()]
-        lt = self.query_one("#latency", DataTable)
-        lt.add_columns("Model", "Use case", *[f"{mid}{' (here)' if i == 0 else ''}" for i, mid in enumerate(machine_ids)])
-        for label, gs in table.items():
-            cells = []
-            for g in groups:
-                v = gs[g][0] if g in gs else None
-                cells.append(f"[{style[v.status]}]{v.status}[/]" if v else "[dim]-[/dim]")
-            matrix.add_row(label, *cells)
-            for g in gs:
-                row = lat.get(label, {}).get(g, {})
-                lt.add_row(label, g, *[latency_cell(row.get(mid)) for mid in machine_ids])
-            for g in sorted(gs, key=lambda u: groups.index(u) if u in groups else len(groups)):
-                packs = gs[g][1]
-                for name, pv in packs.items():
-                    if pv.status != "NO DATA":
-                        n = answered[(label, name)]
-                        detail.add_row(label, section_of.get(g, ""), g, name, f"[{style[pv.status]}]{pv.status}[/]",
-                                       f"{right[(label, name)]}/{n}" if n else "-", dates.span(when[(label, name)]),
-                                       "; ".join(pv.reasons)[:160])
+            if r["model"] == self.label:
+                when[r["suite"]].append(dates.answered_at(r.get("raw") or {}))
+        for g in self.groups + [g for g in self.use_cases if g not in self.groups]:
+            for name, pv in self.use_cases.get(g, (None, {}))[1].items():
+                n = answered[name]
+                t.add_row(g, name, f"[{dashboard.STYLE[pv.status]}]{dashboard.GLYPH[pv.status]} {pv.status}[/]",
+                          f"{right[name]}/{n}" if n else "-", dates.span(when[name]) if when[name] else "-",
+                          rich_escape("; ".join(pv.reasons)[:160]))
+        lt = self.query_one("#readiness-latency", DataTable)
+        machine_ids = sorted({mid for by in self.latency.values() for mid in by})
+        lt.add_columns("Use case", *machine_ids)
+        for g, by in self.latency.items():
+            lt.add_row(g, *[latency_cell(by.get(mid)) for mid in machine_ids])
 
 
 # ------------------------------------------------------------------ app
@@ -3784,7 +4158,30 @@ class EvalsApp(App):
     .dialog-buttons { height: 3; margin-top: 1; }
     .dialog-buttons Button { margin-right: 2; }
     #results-info { padding: 0 1; height: auto; }
-    #readiness-short { padding: 0 1 1 1; height: auto; }
+    #ov-body { height: 1fr; }
+    #ov-cards { height: 7; margin: 1 0 0 0; }
+    .card { width: 1fr; height: 7; border: round $primary; border-title-color: $text; border-title-style: bold;
+            padding: 0 1; margin-right: 1; }
+    .card Digits { width: auto; }
+    .card-ready Digits { color: $success; }
+    .card-undecided Digits { color: $warning; }
+    .card-blocked Digits { color: $error; }
+    .ov-heading { text-style: bold; color: $text-muted; padding: 1 1 0 1; }
+    #ov-best { height: auto; text-wrap: nowrap; text-overflow: ellipsis; }
+    #ov-readiness { height: auto; margin: 0 1; }
+    #ov-next { height: auto; text-wrap: nowrap; text-overflow: ellipsis; }
+    #readiness-controls { height: 3; }
+    #readiness-kpis { width: 1fr; padding: 1 1 0 1; }
+    #readiness-show { width: 22; }
+    #readiness-help { padding: 0 1; height: auto; }
+    #tab-readiness { height: 1fr; }
+    #readiness { height: 1fr; }
+    #readiness-pane { height: auto; max-height: 12; border: round $accent; border-title-color: $text;
+                      border-title-style: bold; padding: 0 1; text-wrap: nowrap; text-overflow: ellipsis; }
+    #readiness-legend { padding: 0 1; height: 1; }
+    ReadinessDetailScreen { align: center middle; }
+    #readiness-packs { height: auto; max-height: 24; }
+    #readiness-latency { height: auto; max-height: 10; }
     #machine { padding: 0 1; height: auto; }
     #tune-status { padding: 0 1; height: auto; min-height: 2; background: $boost; }
     #tune-log { height: 1fr; }
@@ -3799,12 +4196,18 @@ class EvalsApp(App):
     #ins-controls Select { width: 40; margin-right: 1; }
     #ins-controls #ins-cost { width: 20; }
     #ins-body { height: 1fr; }
+    .ins-card { height: auto; border: round $primary; border-title-color: $text; border-title-style: bold;
+                padding: 0 1; margin: 1 1 0 0; }
+    .ins-head { margin-bottom: 1; }
+    .ins-chart { text-wrap: nowrap; text-overflow: ellipsis; }
+    .ins-more { margin-top: 1; }
     #pta-controls Select { width: 28; margin-right: 1; }
     #pta-controls #pta-sort { width: 18; }
     #pta-controls #pta-min-score { width: 18; }
-    #pta-bars { height: auto; padding: 1 0 0 0; }
-    #pta { width: 1fr; height: auto; margin-top: 1; }
-    #pta-left-out { height: auto; padding: 1 0 0 0; }
+    #pta-note { padding: 1 1 0 1; height: auto; }
+    #pta { width: 1fr; height: auto; max-height: 1fr; margin-top: 1; }
+    #pta-left-out { height: auto; padding: 1 1 0 1; }
+    #pta-legend { height: auto; padding: 1 1 0 1; }
     #pq-controls Checkbox { width: auto; }
     #pq-controls Select { width: 22; margin-right: 1; }
     #pq-models { margin-right: 1; min-width: 20; }
@@ -3812,6 +4215,13 @@ class EvalsApp(App):
     #fail-models { margin-right: 1; min-width: 20; }
     #fail-kind { width: 28; margin-right: 1; }
     #fail-count { width: auto; padding: 1 1; }
+    #fail-bar { height: 1; padding: 0 1; margin-top: 1; }
+    #fail-legend { height: auto; padding: 0 1; margin-bottom: 1; link-style: none; link-style-hover: underline; }
+    #pta-left-out { link-style: underline; }
+    #tab-failures { height: 1fr; }
+    #failures { height: 1fr; }
+    #fail-pane { height: auto; max-height: 8; border: round $accent; border-title-color: $text;
+                 border-title-style: bold; padding: 0 1; }
     #pq-compare-title { padding: 0 1; height: auto; }
     #pq-summary { height: auto; }   /* every picked model, no scrolling: the tab scrolls instead */
     #pq-legend { padding: 0 1; height: auto; }

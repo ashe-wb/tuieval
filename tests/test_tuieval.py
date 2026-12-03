@@ -2046,7 +2046,7 @@ class PTAIndex(unittest.TestCase):
                         await pilot.pause(0.5)
                         t = app.screen.query_one("#pta", DataTable)
                         rows = [[str(c) for c in t.get_row_at(i)] for i in range(t.row_count)]
-                        tri = str(app.screen.query_one("#pta-bars", Static).render())
+                        tri = str(app.screen.query_one("#pta-legend", Static).render())
                         app.screen.query_one("#pq-disagree").value = True       # right vs wrong on all 4
                         await pilot.pause(0.3)
                         pq = app.screen.query_one("#per-question", DataTable)
@@ -2062,24 +2062,31 @@ class PTAIndex(unittest.TestCase):
                             x = sum(c.get_render_width(t) for c in t.ordered_columns[:i]) + 1
                             await pilot.click(t, offset=(x, 0))
                             await pilot.pause(0.2)
-                            return [str(t.get_row_at(r)[0]) for r in range(t.row_count)], \
+                            return [t.coordinate_to_cell_key((r, 0)).row_key.value for r in range(t.row_count)], \
                                    [c.label.plain for c in t.ordered_columns]
                         sorts = {}
+                        app.screen.query_one(TabbedContent).active = "tab-pta"   # clicks land on the shown tab
+                        await pilot.pause(0.3)
                         pta_t = app.screen.query_one("#pta", DataTable)
-                        sorts["up"], _ = await click_header(pta_t, "answers right")
-                        sorts["down"], sorts["labels"] = await click_header(pta_t, "answers right")
+                        sorts["up"], _ = await click_header(pta_t, "Right")
+                        sorts["down"], sorts["labels"] = await click_header(pta_t, "Right")
                         app.pq_models = set()
                         app.screen.fill_pta()                                   # rebuilt: still sorted
                         await pilot.pause(0.2)
-                        sorts["kept"] = [str(pta_t.get_row_at(r)[0]) for r in range(pta_t.row_count)]
-                        bars_w = app.screen.query_one("#pta-bars", Static)
+                        sorts["kept"] = [pta_t.coordinate_to_cell_key((r, 0)).row_key.value for r in range(pta_t.row_count)]
+                        bars_w = app.screen.query_one("#pta-left-out", Static)
                         shown = [x["model"] for x in app.screen.pta_result["models"]]
-                        await pilot.click(bars_w, offset=(1, 1 + 2 + shown.index("hosted")))   # a click on its name
-                        await pilot.pause(0.3)
+                        async def click_name(model):   # a real click on the model's name
+                            pta_t = app.screen.query_one("#pta", DataTable)
+                            row = pta_t.get_row_index(model)
+                            x = sum(c.get_render_width(pta_t) for c in pta_t.ordered_columns[:1]) + 1
+                            await pilot.click(pta_t, offset=(x, pta_t.header_height + row))
+                            await pilot.click(pta_t, offset=(x, pta_t.header_height + row))
+                            await pilot.pause(0.3)
+                        await click_name("hosted")
                         clicks = {"removed": [sorted(app.pq_models), [x["model"] for x in app.screen.pta_result["models"]],
-                                              "Removed: hosted" in str(bars_w.render())]}
-                        await pilot.click(bars_w, offset=(1, 1 + 2))                         # the last one stays
-                        await pilot.pause(0.3)
+                                              "Hidden: hosted" in str(bars_w.render())]}
+                        await click_name("good")                                             # the last one stays
                         clicks["last"] = sorted(app.pq_models)
                         app.screen.action_pta_restore(0)
                         await pilot.pause(0.3)
@@ -2087,7 +2094,7 @@ class PTAIndex(unittest.TestCase):
                         app.screen.action_pta_remove(shown.index("hosted"))
                         app.screen.action_pta_restore_all()
                         await pilot.pause(0.3)
-                        clicks["all"] = [sorted(app.pq_models), "Removed" in str(bars_w.render())]
+                        clicks["all"] = [sorted(app.pq_models), "Hidden" in str(bars_w.render())]
                         sorts["clicks"] = clicks
                         app.screen.query_one(TabbedContent).active = "tab-failures"
                         await pilot.pause(0.3)
@@ -2128,7 +2135,7 @@ class PTAIndex(unittest.TestCase):
                             opened[pq.ordered_columns[col].label.plain.split(" ×")[0]] = app.screen.entries[0]["model"]
                             app.screen.dismiss()
                             await pilot.pause(0.2)
-                        print(json.dumps({"rows": rows, "bars": "P parsimony" in tri, "disagree": [both, alone], "opened": opened,
+                        print(json.dumps({"rows": rows, "bars": "frontier" in tri, "disagree": [both, alone], "opened": opened,
                                           "tab": tab, "sorts": sorts, "fails": fails}))
                 asyncio.run(go())
             """)
@@ -2136,16 +2143,16 @@ class PTAIndex(unittest.TestCase):
                                env=dict(os.environ, TUIEVAL_HOME=ws, TUIEVAL_DETECT_PORTS=""))
             got = json.loads(p.stdout.strip().splitlines()[-1]) if p.stdout.strip() else p.stderr
             self.assertIsInstance(got, dict, got)
-            self.assertTrue(got["bars"])
+            self.assertTrue(got["bars"])                                    # the legend under the Leaderboard
             self.assertEqual(got["disagree"], [4, 0])
             self.assertGreaterEqual(len(got["opened"]), 2)
             self.assertEqual(got["opened"], {m: m for m in got["opened"]})   # a cell opens its column's model
-            self.assertEqual(got["tab"], "tab-pta")                  # Results opens on the PTA index
-            self.assertEqual([(r[0], r[4]) for r in got["rows"]][0], ("good", "4/4"))
+            self.assertEqual(got["tab"], "tab-overview")             # Results opens on the Overview
+            self.assertEqual([(r[1].split()[0], r[3]) for r in got["rows"]][0], ("good", "4/4"))
             s = got["sorts"]   # a click on a column name sorts by it, a second click reverses
             self.assertEqual((s["up"], s["down"], s["kept"]), (["hosted", "good"], ["good", "hosted"], ["good", "hosted"]))
-            self.assertIn("answers right ▼", s["labels"])
-            c = s["clicks"]   # a click on a name in the bars leaves it out of every tab; the last one stays
+            self.assertIn("Right ▼", s["labels"])
+            c = s["clicks"]   # a click on a name in the Leaderboard leaves it out of every tab; the last one stays
             self.assertEqual(c["removed"], [["good"], ["good"], True])
             self.assertEqual(c["last"], ["good"])
             self.assertEqual(c["restored"], [["good", "hosted"], 2])
@@ -2189,7 +2196,7 @@ class PTAIndex(unittest.TestCase):
             self.assertEqual(got["shown"], [True, False])          # the checkbox only once a machine is picked
             self.assertEqual(got["options"][0], "All machines")
             self.assertIn("other-mac (4 answers)", got["options"])
-            self.assertIn("all 1 model(s) answered on other-mac (hosted models: any machine)", got["note"])
+            self.assertIn("all 1 model answered on other-mac (hosted models: any machine)", got["note"])
             self.assertEqual((got["fails"], got["box"]), ("4 failures", True))
 
 
@@ -2592,7 +2599,7 @@ class FirstRun(unittest.TestCase):
         # right after Passed; the best in bold green
         self.assertEqual(out.stdout.strip(), "Passed ['[bold green]100%[/bold green]', '75%']", out.stderr[-2000:])
 
-    def test_results_open_on_pta_index(self):
+    def test_results_open_on_overview(self):
         tuieval(self.ws, "add", "my-model", "--server", "local")
         code = textwrap.dedent("""
             import asyncio
@@ -2611,7 +2618,7 @@ class FirstRun(unittest.TestCase):
         """)
         out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                              env=dict(os.environ, TUIEVAL_HOME=self.ws, TUIEVAL_DETECT_PORTS=""), timeout=60).stdout.strip()
-        self.assertEqual(out, "ResultsScreen tab-pta | PTA index | Insights | Production readiness | Per question | Failures")
+        self.assertEqual(out, "ResultsScreen tab-overview | Overview | Leaderboard | Insights | Readiness | Per question | Failures")
 
     def test_stream_follows_only_at_the_bottom(self):
         code = textwrap.dedent("""
@@ -3756,12 +3763,14 @@ class Insights(unittest.TestCase):
                         await pilot.pause(0.5)
                         app.screen.query_one(TabbedContent).active = "tab-insights"
                         await pilot.pause(0.5)
-                        text = str(app.screen.query_one("#ins-panels", Static).render())
+                        text = " ".join(str(c[0].border_title).replace("  ", " ") + " "
+                                        + " ".join(str(w.render()) for w in c[1:]) for c in app.screen.ins_cards)
                         print("good" == app.screen.query_one("#ins-ref", Select).value, "7 Next runs" in text,
                               "Behind good for certain" in text)
                         app.screen.query_one("#ins-ref", Select).value = "bad"
                         await pilot.pause(0.5)
-                        text = str(app.screen.query_one("#ins-panels", Static).render())
+                        text = " ".join(str(c[0].border_title).replace("  ", " ") + " "
+                                        + " ".join(str(w.render()) for w in c[1:]) for c in app.screen.ins_cards)
                         print("Reference: bad" in text, app.insights_ref)
                 asyncio.run(go())
             """)
@@ -4846,6 +4855,188 @@ class EndpointPrefetch(unittest.TestCase):
             late = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                                   env=dict(os.environ, TUIEVAL_HOME=ws, XDG_CACHE_HOME=cache))
             self.assertEqual(json.loads(late.stdout)["calls"], ["x/a", "x/b", "x/down"], late.stderr)
+
+
+class Dashboard(unittest.TestCase):
+    """Results answer first: the Overview's cards and best per use case, the Readiness matrix with its
+    detail pane (dashboard.py)."""
+
+    def test_pieces(self):
+        from tuieval import dashboard
+        from tuieval.verdict import Verdict
+        self.assertEqual(Text_plain(dashboard.bar(0.5, 4)), "██  ")
+        self.assertEqual(Text_plain(dashboard.bar(1 / 16, 2)), "▏ ")        # eighth-cell steps
+        self.assertEqual(Text_plain(dashboard.bar(2, 3)), "███")              # clamped
+        ev = lambda p, n, crit=0, cert=True: {"trials": n, "passed": p, "critical_failures": crit, "critical_trials": 0,  # noqa: E731
+                                               "certified": cert, "acc_lo": p / n - 0.1, "acc_hi": min(1, p / n + 0.1)}
+        ok = Verdict("PASS", ["fine"], ev(9, 10))
+        crit = Verdict("FAIL", ["3 critical failures"], ev(8, 10, 3))
+        low = Verdict("FAIL", ["accuracy 20%"], ev(2, 10))
+        open_ = Verdict("INCONCLUSIVE", ["run Certify to finish"], ev(5, 5, cert=False))
+        none = Verdict("NO DATA", ["not run yet"], {})
+        cell = lambda v, slow=False: Text_plain(dashboard.status_cell(v, {"p": v}, slow))  # noqa: E731
+        self.assertEqual([cell(ok), cell(crit), cell(low), cell(open_), cell(none), cell(ok, True)],
+                         ["✓ 90%", "✗ 3 crit", "✗ 20%", "◐ 100%", "·", "✓ 90% ⏱"])
+        self.assertGreater(dashboard.cell_rank(ok, {"p": ok}), dashboard.cell_rank(open_, {"p": open_}))
+        self.assertIsNone(dashboard.cell_rank(none, {}))
+        table = {"a": {"X": (ok, {"p": ok}), "Y": (crit, {"q": crit})}, "b": {"X": (crit, {"p": crit})},
+                 "c": {"X": (open_, {"p": open_})}, "d": {"X": (none, {})}}
+        self.assertEqual(dashboard.kpis(table), {"ready": 1, "undecided": 1, "blocked": 1, "not run": 1})
+        self.assertEqual(sorted(table, key=lambda l: dashboard.model_rank(table[l])), ["a", "c", "b", "d"])
+        self.assertIn("✓ 1 ready", Text_plain(dashboard.kpi_line(dashboard.kpis(table))))
+        self.assertEqual(dashboard.detail_title("a", table["a"]), "a · ready for X")
+        self.assertIn("3 critical failures", Text_plain(dashboard.detail_line("Y", crit, {"q": crit})))
+        self.assertIn("→ run Certify to finish", Text_plain(dashboard.detail_line("X", open_, {"p": open_})))
+        models = [{"model": "lean", "A": 90, "tokens": 100, "total_s": 9}, {"model": "best", "A": 99, "tokens": 900,
+                  "total_s": 1}, {"model": "worse", "A": 80, "tokens": 500, "total_s": 5}]
+        self.assertEqual(dashboard.frontier(models), {"lean", "best"})          # worse: lean beats it on both
+        self.assertEqual(dashboard.frontier(models, "time"), {"best"})
+        lines = dashboard.best_lines(["X", "Y"], {}, {"X": (["m1", "m2"], [("m1", 1.0), ("m2", 1.0), ("m3", 0.97)])},
+                                     todo={"Y": "run y"})
+        self.assertIn("m1 +1 tied", Text_plain(lines[0]))
+        self.assertIn("close", Text_plain(lines[0]))                             # m3 under 5 points behind
+        self.assertIn("→ run y", Text_plain(lines[1]))
+        kinds = (("wrong", "red", "█"), ("cut off", "yellow", "█"), ("critical", "#ff5faf", "▓"))
+        bar, legend = dashboard.kind_bar({"wrong": 7, "cut off": 2, "critical": 1}, kinds, 30, "wrong", "screen.k")
+        self.assertEqual(len(Text_plain(bar)), 30)                                # exactly the width asked
+        self.assertEqual(Text_plain(bar).count("▓"), 3)                           # 10% of 30
+        self.assertIn("wrong 70% (7)", Text_plain(legend))
+        self.assertIn("every kind", Text_plain(legend))                           # a kind picked: a way back
+        self.assertEqual(dashboard.kind_bar({}, kinds, 30), ("", ""))
+
+    def test_leaderboard_rows(self):
+        from tuieval import dashboard, pta
+
+        def row(model, test, ok, secs, tokens, finish=False):
+            return {"model": model, "suite": "p", "test": f"p: {test}", "ok": ok, "latency": secs * 1000,
+                    "tokens": tokens, "truncated": finish, "gen_tps": 50, "repeat": 0}
+        rows = [row(m, t, ok, secs, tok, cut) for m, ok, secs, tok, cut in
+                (("lean", True, 2, 100, False), ("best", True, 1, 900, False), ("worse", False, 9, 500, True))
+                for t in ("q1", "q2")]
+        rows[1]["ok"] = False   # lean: 1 of 2
+        res = pta.index(rows, min_score=0)
+        header, table = dashboard.leaderboard(res, wide=False)
+        self.assertEqual(header, ["#", "Model", "Accuracy", "Right", "Tokens / answer", "Time / answer"])
+        plain = {Text_plain(r[1][0]).split()[0]: [Text_plain(c[0]) for c in r] for r in table}
+        self.assertEqual([Text_plain(r[1][0]).split()[0] for r in table], ["best", "lean", "worse"])   # by accuracy
+        self.assertIn("◆", plain["best"][0])                     # most accurate
+        self.assertIn("◆", plain["lean"][0])                     # leanest
+        self.assertNotIn("◆", plain["worse"][0])                 # lean beats it on both
+        self.assertTrue(plain["lean"][4].rstrip().endswith("★"))  # fewest tokens
+        self.assertIn("✂100%", plain["worse"][2])                # every answer cut off
+        self.assertEqual(plain["lean"][3], "1/2")
+        self.assertEqual(table[0][2][1], 1.0)                     # sorts by the accuracy, not the bar
+        header, _ = dashboard.leaderboard(res, wide=True, names={"best": "b…t"})
+        self.assertEqual(header[-3:], ["tok/s", "TTFT s", "Mem GB"])
+
+    def test_overview_and_readiness_tabs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            tuieval(tmp, "init", ws)
+            d = os.path.join(ws, "packs", "apps")
+            os.makedirs(d)
+            write(os.path.join(d, "pack.toml"), 'label = "apps"\ngroup = "Building"\n[certify]\nrepeat = 1\n'
+                                                '[gate]\nmin_accuracy = 0.5\n')
+            write(os.path.join(d, "tests.yaml"), "".join(
+                f"- {{id: {t}, input: question {t}, expected: 1, reference: 'ANSWER: 1', wrong: ['ANSWER: 2']}}\n"
+                for t in "abcd"))
+            right, wrong = Mock(os.path.join(ws, "packs"), "oracle"), Mock(os.path.join(ws, "packs"), "wrong")
+            try:
+                with open(os.path.join(ws, "models.toml"), "a") as f:
+                    f.write(f'\n[servers.here]\nurl = "http://127.0.0.1:{right.port}"\n'
+                            f'\n[servers.there]\nurl = "http://127.0.0.1:{wrong.port}"\n')
+                tuieval(ws, "add", "mock", "--server", "here", "--label", "good-model-with-a-rather-long-name-q4_k_m")
+                tuieval(ws, "add", "mock", "--server", "there", "--label", "bad")
+                tuieval(ws, "run", "--tier", "certify")
+            finally:
+                right.stop()
+                wrong.stop()
+            good = "good-model-with-a-rather-long-name-q4_k_m"
+            code = textwrap.dedent("""
+                import asyncio, json
+                from tuieval.tui import EvalsApp, ResultsScreen, ReadinessDetailScreen
+                from textual.widgets import DataTable, Digits, Select, Static, TabbedContent
+                def text(w):
+                    return str(w.render())
+                async def go():
+                    app = EvalsApp({})
+                    async with app.run_test(size=(100, 40)) as pilot:
+                        await pilot.pause()
+                        app.push_screen(ResultsScreen())
+                        await pilot.pause(0.5)
+                        s, out = app.screen, {}
+                        out["tab"] = s.query_one(TabbedContent).active
+                        out["cards"] = [s.query_one(f"#ov-{k}-n", Digits).value for k in ("ready", "undecided", "blocked")]
+                        out["best"] = text(s.query_one("#ov-best", Static))
+                        g = s.query_one("#ov-readiness", DataTable)
+                        out["glance"] = [g.coordinate_to_cell_key((r, 0)).row_key.value for r in range(g.row_count)]
+                        g.focus()
+                        await pilot.press("down", "enter")                        # a model in the Overview: Readiness
+                        await pilot.pause(0.3)
+                        m = s.query_one("#readiness", DataTable)
+                        out["jumped"] = [s.query_one(TabbedContent).active, m.cursor_row]
+                        out["rows"] = [[str(c) for c in m.get_row_at(r)] for r in range(m.row_count)]
+                        out["fits"] = m.virtual_size.width <= m.size.width
+                        pane = s.query_one("#readiness-pane", Static)
+                        out["pane"] = [pane.border_title, text(pane)]
+                        await pilot.press("up")
+                        await pilot.pause(0.2)
+                        out["pane_up"] = pane.border_title
+                        s.query_one("#readiness-show", Select).value = "blocked"
+                        await pilot.pause(0.3)
+                        out["blocked"] = [m.coordinate_to_cell_key((r, 0)).row_key.value for r in range(m.row_count)]
+                        m.focus()
+                        await pilot.press("enter")
+                        await pilot.pause(0.3)
+                        d = app.screen
+                        out["detail"] = [type(d).__name__, [[str(c) for c in d.query_one("#readiness-packs", DataTable).get_row_at(0)]]]
+                        d.dismiss()
+                        await pilot.pause(0.2)
+                        s.query_one(TabbedContent).active = "tab-failures"
+                        await pilot.pause(0.3)
+                        f = s.query_one("#failures", DataTable)
+                        out["fails"] = [f.row_count, text(s.query_one("#fail-bar", Static)), text(s.query_one("#fail-legend", Static)),
+                                        s.query_one("#fail-pane", Static).border_title]
+                        f.focus()
+                        await pilot.press("down")
+                        await pilot.pause(0.2)
+                        out["fail_down"] = s.query_one("#fail-pane", Static).border_title
+                        s.action_fail_kind("critical")                            # a click on a kind under the bar
+                        await pilot.pause(0.3)
+                        out["fail_kind"] = [s.query_one("#fail-kind", Select).value, f.row_count]
+                        print(json.dumps(out))
+                asyncio.run(go())
+            """)
+            p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
+                               env=dict(os.environ, TUIEVAL_HOME=ws, TUIEVAL_DETECT_PORTS=""))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout.strip().splitlines()[-1])
+            self.assertEqual(out["tab"], "tab-overview")
+            self.assertEqual(out["cards"], ["1", "0", "1"])                     # good passes, bad fails
+            self.assertIn("100%", out["best"])
+            self.assertEqual(out["glance"], [good, "bad"])                       # strongest first
+            self.assertEqual(out["jumped"], ["tab-readiness", 1])
+            self.assertEqual([r[1] for r in out["rows"]], ["✓ 100%", "✗ 0%"])
+            self.assertTrue(out["rows"][0][0].startswith("good"))
+            self.assertTrue(out["fits"])                                         # no horizontal scroll at 100 columns
+            self.assertEqual(out["pane"][0], "bad · not ready for Building")
+            self.assertIn("✗ FAIL", out["pane"][1])
+            self.assertEqual(out["pane_up"], f"{good} · ready for Building")
+            self.assertEqual(out["blocked"], ["bad"])                            # Show: Blocked
+            self.assertEqual(out["detail"][0], "ReadinessDetailScreen")
+            self.assertEqual([Text_plain(c) for c in out["detail"][1][0][:3]], ["Building", "apps", "✗ FAIL"])
+            rows, bar, legend, title = out["fails"]
+            self.assertEqual(rows, 4)                                              # bad got all 4 wrong
+            self.assertEqual(len(bar.strip()), 100 - 4)                            # the window's width, less padding
+            self.assertIn("wrong 100% (4)", legend)
+            self.assertRegex(title, r"^apps: [abcd] · bad$")
+            self.assertNotEqual(out["fail_down"], title)                           # the pane follows the cursor
+            self.assertEqual(out["fail_kind"], ["critical", 0])
+
+
+def Text_plain(markup):
+    from rich.text import Text
+    return Text.from_markup(markup).plain
 
 
 if __name__ == "__main__":
