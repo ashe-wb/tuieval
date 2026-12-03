@@ -527,10 +527,13 @@ with the model's reasoning and answer as they stream, then recent results with t
                          reference, the best model per use case, the strongest models' verdicts and the
                          Certify runs that would settle them. Results open here; enter on a model
                          opens it in Readiness.
-  PTA index              parsimony (tokens), time and accuracy per model, a bar each: tokens and time
-                         as long as they took (shorter is better; 2.4× = 2.4 times the best), accuracy
-                         longer is better. Per-answer numbers, tok/s, TTFT and memory in the table.
-                         Click a model's name to remove it from view (every tab).
+  Leaderboard            the PTA index as one ranked table: accuracy (longer is better), then tokens and
+                         time per answer (shorter is better; 2.4× = 2.4 times the best, ★ the best).
+                         ◆ marks the frontier: no other model is both more accurate and leaner.
+                         ✂ answers cut off at max_tokens (they count as wrong), ⚠ answers past the
+                         max_tokens sent (over budget), ×n answers per question (×1: one answer decides
+                         each result). Partial credit shows as Score when it differs. Click a model's
+                         name to hide it (every tab); "show which" lists the models not compared.
   Insights               charts with what to do next, against a reference model
   Readiness              one verdict per model and use case: ✓ pass, ✗ fail (n crit = critical
                          failures), ◐ undecided, · not run, ⏱ too slow on this machine. The pane
@@ -3002,7 +3005,7 @@ class ResultsScreen(Screen):
                     yield DataTable(id="ov-readiness", zebra_stripes=True, cursor_type="row")
                     yield Static("DO NEXT", classes="ov-heading", id="ov-next-heading")
                     yield Static(id="ov-next")
-            with TabPane("PTA index", id="tab-pta"):
+            with TabPane("Leaderboard", id="tab-pta"):
                 with Horizontal(id="pta-controls"):
                     yield Select([("All packs", "")], id="pta-pack", allow_blank=False, value="")
                     yield Select([("By accuracy", "accuracy"), ("By score", "score")], id="pta-sort",
@@ -3011,13 +3014,10 @@ class ResultsScreen(Screen):
                                  id="pta-min-score", allow_blank=False,
                                  value=getattr(self.app, "pta_min_score", pta.MIN_SCORE))
                     yield Button("Models: all", id="pta-models")
-                yield Static("[dim]P parsimony (tokens): tokens used, reasoning and answer. T time: total time. "
-                             "A accuracy: answers right. Verdicts and critical failures are in Production "
-                             "readiness.[/dim]")
                 yield Static(id="pta-note")
-                yield Static(id="pta-bars")
-                yield DataTable(id="pta", zebra_stripes=True, cursor_type="none")
+                yield DataTable(id="pta", zebra_stripes=True, cursor_type="cell")
                 yield Static(id="pta-left-out")
+                yield Static(id="pta-legend")
             with TabPane("Insights", id="tab-insights"):
                 with Horizontal(id="ins-controls"):
                     yield Select([], id="ins-ref", prompt="Reference model", allow_blank=True)
@@ -3460,7 +3460,7 @@ class ResultsScreen(Screen):
     def fill_pta(self):
         """The PTA index (pta.py) of the picked models (Models button, shared with Per question) on
         the finished results, over the questions all of them answered."""
-        from . import pta
+        from . import dashboard, pta
         e = self.app.engine
         rows = [r for r in self.rows if r.get("path") not in self.superseded]
         packs = sorted({r["suite"] for r in rows})
@@ -3481,8 +3481,9 @@ class ResultsScreen(Screen):
         t.clear(columns=True)
         if not present:
             self.query_one("#pta-note", Static).update("No finished results to compare yet.")
-            self.query_one("#pta-bars", Static).update("")
             self.query_one("#pta-left-out", Static).update("")
+            self.query_one("#pta-legend", Static).update("")
+            self.pta_shown = False
             return
         # none picked: every model with enough answers and score (pta.index leaves out the rest, and says so).
         # The models a pack picked (all that answered it) aren't a pick by hand: the minimum score applies to them
@@ -3492,27 +3493,71 @@ class ResultsScreen(Screen):
                            self.query_one("#pta-sort", Select).value or "accuracy",
                            self.query_one("#pta-min-score", Select).value or 0, score_models=by_pack)
         result["ran_on"] = self.ran_on()
-        self.query_one("#pta-note", Static).update(pta.scope_note(result, sorted(present)))
         self.pta_result = result
+        k = len(result["models"])
+        self.query_one("#pta-note", Static).update(
+            f"[b]Compared on the {result['questions']} questions all {k} model{'s' * (k != 1)} answered[/b]"
+            f"{rich_escape(compare.ran_on_note(*(result['ran_on'] or (None,))))}"
+            "[dim]  · ranked by accuracy; tokens and time per answer, shorter is better · ? explains[/dim]"
+            if result["questions"] else rich_escape(pta.scope_note(result, sorted(present))))
         removed = [m for m in self.pta_removed_now() if m in present]
-        self.query_one("#pta-bars", Static).update(
-            "\n".join(pta.bars(result, click="screen.pta_remove")
-                      + ([f"\n[dim]Click a name to remove it. Removed:[/dim] "
-                          + "  ".join(f"[@click=screen.pta_restore({self.pta_removed_now().index(m)})]{rich_escape(m)}[/]"
-                                      for m in removed)
-                          + "  [dim]·[/dim]  [@click=screen.pta_restore_all]show all[/]"] if removed
-                         else ["\n[dim]Click a name to remove it from view.[/dim]"]))
-            if result["questions"] else "")
-        self.query_one("#pta-left-out", Static).update(
-            "\n".join(f"[dim]{rich_escape(line)}[/dim]" for line in pta.left_out_lines(result)))
-        header, table = pta.table(result)
-        self.pta_shown = bool(table)    # to refit on resize
-        if table:
-            table = fit_first_column(header, table, (self.size.width or self.app.size.width) - 3)
-        for i, h in enumerate(header):   # sized to the contents: added before the rows, a column keeps its header's width
-            t.add_column(h, width=max(len(h), *(len(r[i]) for r in table)) if table else None)
-        t.add_rows(table)
+        lines = pta.left_out_lines(result)
+        if getattr(self.app, "pta_left_out_open", False) or not lines:
+            notes = [f"[dim]{rich_escape(line)}[/dim]" for line in lines]
+            if lines:
+                notes.append("[@click=screen.pta_left_out]fold[/]")
+        else:
+            counts = []
+            if result["left_out"]:
+                counts.append(f"{len(result['left_out'])} with too few answers")
+            if result.get("low_score"):
+                counts.append(f"{len(result['low_score'])} scoring under {result.get('min_score', pta.MIN_SCORE):g}%")
+            if result["no_answers"]:
+                counts.append(f"{len(result['no_answers'])} with only server errors")
+            shared = sum(bool(x["alongside"]) for x in result["models"])
+            if shared:
+                counts.append(f"{shared} ran alongside other models")
+            notes = [f"[dim]Not compared: {', '.join(counts)}.[/dim] [@click=screen.pta_left_out]show which[/]"
+                     if counts else f"[dim]{rich_escape(lines[0])}[/dim]"]
+        if removed:
+            notes.insert(0, "[dim]Hidden:[/dim] " + "  ".join(
+                f"[@click=screen.pta_restore({self.pta_removed_now().index(m)})]{rich_escape(m)} ✕[/]" for m in removed)
+                + "  [dim]·[/dim]  [@click=screen.pta_restore_all]show all[/]")
+        self.query_one("#pta-left-out", Static).update("\n".join(notes))
+        self.query_one("#pta-legend", Static).update(dashboard.LEADERBOARD_LEGEND if result["questions"] else "")
+        self.pta_shown = bool(result["models"]) and bool(result["questions"])    # to refit on resize
+        if not self.pta_shown:
+            return
+        room = (self.size.width or self.app.size.width) - 3
+        wide = room >= 150
+        header, table = dashboard.leaderboard(result, wide=wide)
+        # the model column takes what the others leave (names trimmed in the middle, the ×n kept)
+        widths = [max(cell_len(h), *(Text.from_markup(r[i][0]).cell_len for r in table)) for i, h in enumerate(header)]
+        name_room = max(20, room - sum(w + 2 for i, w in enumerate(widths) if i != 1) - 2)
+        models = [x["model"] for x in result["models"]]
+        tag_w = max(len(pta.repeats(x)) + 1 if x.get("repeats") else 0 for x in result["models"])
+        header, table = dashboard.leaderboard(result, wide=wide,
+                                              names=dict(zip(models, trim_names(models, max(12, name_room - tag_w)))))
+        for i, h in enumerate(header):
+            w = max(cell_len(h), *(Text.from_markup(r[i][0]).cell_len for r in table))
+            t.add_column(h, width=w, key=h)
+        for model, row in zip(models, table):
+            t.add_row(*[sort_cell(markup, value) for markup, value in row], key=model)
         self.sort_table(t)
+
+    def action_pta_left_out(self):
+        self.app.pta_left_out_open = not getattr(self.app, "pta_left_out_open", False)
+        self.fill_pta()
+
+    @on(DataTable.CellSelected, "#pta")
+    def pta_cell_selected(self, event):
+        """A click (or enter) on a model's name in the Leaderboard hides it from every tab."""
+        if event.coordinate.column != 1:
+            return
+        shown = [x["model"] for x in getattr(self, "pta_result", {}).get("models", [])]
+        model = event.cell_key.row_key.value
+        if model in shown:
+            self.action_pta_remove(shown.index(model))
 
     def fill_per_question(self):
         # a pack being rerun under new questions or settings: its old result file is on its way out,
@@ -4050,9 +4095,10 @@ class EvalsApp(App):
     #pta-controls Select { width: 28; margin-right: 1; }
     #pta-controls #pta-sort { width: 18; }
     #pta-controls #pta-min-score { width: 18; }
-    #pta-bars { height: auto; padding: 1 0 0 0; }
-    #pta { width: 1fr; height: auto; margin-top: 1; }
-    #pta-left-out { height: auto; padding: 1 0 0 0; }
+    #pta-note { padding: 1 1 0 1; height: auto; }
+    #pta { width: 1fr; height: auto; max-height: 1fr; margin-top: 1; }
+    #pta-left-out { height: auto; padding: 1 1 0 1; }
+    #pta-legend { height: auto; padding: 1 1 0 1; }
     #pq-controls Checkbox { width: auto; }
     #pq-controls Select { width: 22; margin-right: 1; }
     #pq-models { margin-right: 1; min-width: 20; }

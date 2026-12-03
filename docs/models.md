@@ -89,7 +89,7 @@ Windows isn't supported (WSL2 works like Linux).
 
 ### Results from one machine
 
-Results from several machines (a synced workspace) are shown together. Once answers come from more than one, Results has a **Machine** dropdown at the top: pick one, and every tab (Overview, PTA index, Insights, Readiness, Per question, Failures) keeps only the answers that ran there. Hosted models' answers stay whatever machine tuieval ran on, since an API's answer doesn't depend on it; untick **Hosted from any machine** to keep only theirs from that machine too. Verdicts then come from that machine's answers alone, so they can differ from the all-machines ones (the tab says so). Answers that recorded no machine are listed as `unknown`.
+Results from several machines (a synced workspace) are shown together. Once answers come from more than one, Results has a **Machine** dropdown at the top: pick one, and every tab (Overview, Leaderboard, Insights, Readiness, Per question, Failures) keeps only the answers that ran there. Hosted models' answers stay whatever machine tuieval ran on, since an API's answer doesn't depend on it; untick **Hosted from any machine** to keep only theirs from that machine too. Verdicts then come from that machine's answers alone, so they can differ from the all-machines ones (the tab says so). Answers that recorded no machine are listed as `unknown`.
 
 On the command line, `--ran-on <id>` does the same for `tuieval pta`, `compare`, `verdict`, `report` and `insights`, and `--ran-on-strict` drops hosted models' answers from other machines. It's not `compare --machine <id>`, which shows speeds as they'd be on that machine; the two combine.
 
@@ -107,7 +107,7 @@ By default a run serves one model at a time. On a machine with room for more, se
 
 ## PTA index
 
-The **PTA index** puts parsimony (tokens), time and accuracy side by side, as a bar for each per model, with a table underneath. It's a tab in Results (which opens on the Overview), and it's also `tuieval pta` and a section in `tuieval report`. There's no combined number; verdicts and critical failures stay in Readiness.
+The **PTA index** puts parsimony (tokens), time and accuracy side by side. In Results it's the **Leaderboard** tab: one ranked table with a bar in each cell and ◆ on the models no other beats on both accuracy and tokens. It's also `tuieval pta` and a section in `tuieval report`. There's no combined number; verdicts and critical failures stay in Readiness.
 
 - **P parsimony (tokens)**: the tokens used, reasoning and answer, on every question compared (each question at its median over repeats). Beside the bar: how many times the leanest model's, e.g. `2.4×` (`1.0×` is the leanest, ★ in the table's **tokens/answer**). Unlike time it doesn't depend on your machine: it's how much a model says to get to an answer, which is what you pay for on an API and what fills its context.
 - **T time**: the total time to answer those questions, as how many times the fastest model's, e.g. `28×` (★ in **time/answer**).
