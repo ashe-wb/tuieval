@@ -2618,7 +2618,7 @@ class FirstRun(unittest.TestCase):
         """)
         out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                              env=dict(os.environ, TUIEVAL_HOME=self.ws, TUIEVAL_DETECT_PORTS=""), timeout=60).stdout.strip()
-        self.assertEqual(out, "ResultsScreen tab-overview | Overview | PTA index | Insights | Readiness | Per question | Failures")
+        self.assertEqual(out, "ResultsScreen tab-overview | Overview | Leaderboard | Insights | Readiness | Per question | Failures")
 
     def test_stream_follows_only_at_the_bottom(self):
         code = textwrap.dedent("""
@@ -4896,6 +4896,13 @@ class Dashboard(unittest.TestCase):
         self.assertIn("m1 +1 tied", Text_plain(lines[0]))
         self.assertIn("close", Text_plain(lines[0]))                             # m3 under 5 points behind
         self.assertIn("→ run y", Text_plain(lines[1]))
+        kinds = (("wrong", "red", "█"), ("cut off", "yellow", "█"), ("critical", "#ff5faf", "▓"))
+        bar, legend = dashboard.kind_bar({"wrong": 7, "cut off": 2, "critical": 1}, kinds, 30, "wrong", "screen.k")
+        self.assertEqual(len(Text_plain(bar)), 30)                                # exactly the width asked
+        self.assertEqual(Text_plain(bar).count("▓"), 3)                           # 10% of 30
+        self.assertIn("wrong 70% (7)", Text_plain(legend))
+        self.assertIn("every kind", Text_plain(legend))                           # a kind picked: a way back
+        self.assertEqual(dashboard.kind_bar({}, kinds, 30), ("", ""))
 
     def test_leaderboard_rows(self):
         from tuieval import dashboard, pta
@@ -4983,6 +4990,20 @@ class Dashboard(unittest.TestCase):
                         await pilot.pause(0.3)
                         d = app.screen
                         out["detail"] = [type(d).__name__, [[str(c) for c in d.query_one("#readiness-packs", DataTable).get_row_at(0)]]]
+                        d.dismiss()
+                        await pilot.pause(0.2)
+                        s.query_one(TabbedContent).active = "tab-failures"
+                        await pilot.pause(0.3)
+                        f = s.query_one("#failures", DataTable)
+                        out["fails"] = [f.row_count, text(s.query_one("#fail-bar", Static)), text(s.query_one("#fail-legend", Static)),
+                                        s.query_one("#fail-pane", Static).border_title]
+                        f.focus()
+                        await pilot.press("down")
+                        await pilot.pause(0.2)
+                        out["fail_down"] = s.query_one("#fail-pane", Static).border_title
+                        s.action_fail_kind("critical")                            # a click on a kind under the bar
+                        await pilot.pause(0.3)
+                        out["fail_kind"] = [s.query_one("#fail-kind", Select).value, f.row_count]
                         print(json.dumps(out))
                 asyncio.run(go())
             """)
@@ -5004,6 +5025,13 @@ class Dashboard(unittest.TestCase):
             self.assertEqual(out["blocked"], ["bad"])                            # Show: Blocked
             self.assertEqual(out["detail"][0], "ReadinessDetailScreen")
             self.assertEqual([Text_plain(c) for c in out["detail"][1][0][:3]], ["Building", "apps", "✗ FAIL"])
+            rows, bar, legend, title = out["fails"]
+            self.assertEqual(rows, 4)                                              # bad got all 4 wrong
+            self.assertEqual(len(bar.strip()), 100 - 4)                            # the window's width, less padding
+            self.assertIn("wrong 100% (4)", legend)
+            self.assertRegex(title, r"^apps: [abcd] · bad$")
+            self.assertNotEqual(out["fail_down"], title)                           # the pane follows the cursor
+            self.assertEqual(out["fail_kind"], ["critical", 0])
 
 
 def Text_plain(markup):
