@@ -140,14 +140,13 @@ def _heat(acc):
     return next(style for floor, style in HEAT if acc >= floor)
 
 
-def use_cases(rows, models, packs):
-    """packs: {name: Pack} (for use cases, their sections and question counts)."""
-    title = "Best model per use case"
+def use_case_scores(rows, models, packs):
+    """(use cases with answers, {(model, use case): (accuracy, share of its questions answered)},
+    {use case: (the best models, [(model, accuracy)] best first)}): the best among models that answered
+    most of a use case (COVERED)."""
     section_of = {u: sec for sec, ucs in verdict.sections(packs) for u in ucs}
     uc = {name: verdict.use_case_of(p) for name, p in packs.items()}
     groups = [u for u in section_of if any(uc.get(r["suite"]) == u for r in rows)]
-    if not groups:
-        return {"title": title, "lines": ["[dim]No results yet.[/dim]"], "actions": []}
     size = {g: sum(len(p.tests) for name, p in packs.items() if uc[name] == g) for g in groups}
     per = collections.defaultdict(lambda: collections.defaultdict(list))     # (model, use case) -> test -> oks
     for r in rows:
@@ -165,6 +164,16 @@ def use_cases(rows, models, packs):
         if full:
             top = max(full.values())
             best[g] = (sorted((m for m, a in full.items() if a == top)), sorted(full.items(), key=lambda x: -x[1]))
+    return groups, cell, best
+
+
+def use_cases(rows, models, packs):
+    """packs: {name: Pack} (for use cases, their sections and question counts)."""
+    title = "Best model per use case"
+    section_of = {u: sec for sec, ucs in verdict.sections(packs) for u in ucs}
+    groups, cell, best = use_case_scores(rows, models, packs)
+    if not groups:
+        return {"title": title, "lines": ["[dim]No results yet.[/dim]"], "actions": []}
     w = max(len(m) for m in models)
     short = {g: (g if len(g) <= CELL - 1 else f"{groups.index(g) + 1} {g[:CELL - 4]}…") for g in groups}
     spans, prev = [], None          # the section names over their use cases' columns
@@ -486,18 +495,17 @@ def _dur(secs):
 
 
 # ---------------------------------------------------------------- 7 next runs
-def next_runs(engine, models, ranking, limit=4, skip=(), ran_on=None):
-    """ranking: models best first (by the reference comparison, else accuracy). The Certify runs that
-    would settle the open verdicts of the strongest `limit` models, with their time."""
+def certify_plan(engine, models, ranking, limit=4, skip=(), ran_on=None, table=None):
+    """[(model, [(pack, answers left, seconds)])]: the Certify runs that would settle the open verdicts
+    of the strongest `limit` models (ranking: best first). table: verdict.readiness, when known."""
     from . import verdict
-    title = "Next runs"
-    table = verdict.readiness(engine, models, ran_on)
+    if table is None:
+        table = verdict.readiness(engine, models, ran_on)
     times = engine.answer_times()
     med = {l: {p: statistics.median(ts) for p, ts in pp.items() if ts} for l, pp in times.items()}
-    lines, actions, total = [], [], 0
-    shown = 0
+    out = []
     for m in ranking:
-        if m not in table or m in skip or shown >= limit:
+        if m not in table or m in skip or len(out) >= limit:
             continue
         todo = []
         for g, (v, packs) in table[m].items():
@@ -509,8 +517,18 @@ def next_runs(engine, models, ranking, limit=4, skip=(), ran_on=None):
                 spa = med.get(m, {}).get(name) or statistics.median(
                     [x[name] for x in med.values() if name in x] or [60.0])
                 todo.append((name, left, left * spa))
-        if not todo:
-            continue
+        if todo:
+            out.append((m, todo))
+    return out
+
+
+def next_runs(engine, models, ranking, limit=4, skip=(), ran_on=None):
+    """ranking: models best first (by the reference comparison, else accuracy). The Certify runs that
+    would settle the open verdicts of the strongest `limit` models, with their time."""
+    title = "Next runs"
+    lines, actions, total = [], [], 0
+    shown = 0
+    for m, todo in certify_plan(engine, models, ranking, limit, skip, ran_on):
         shown += 1
         answers, secs = sum(x[1] for x in todo), sum(x[2] for x in todo)
         label = ", ".join(engine.packs[n].label if n in engine.packs else n for n, *_ in todo)
