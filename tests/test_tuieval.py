@@ -1087,6 +1087,16 @@ class HostedBeside(unittest.TestCase):
     def results(self, label):
         return json.loads(read(os.path.join(self.ws, "results", label, "apps.json")))["results"]
 
+    def test_removed_model_label(self):
+        # a window that still lists a model removed from models.toml must not crash on it
+        from tuieval import engine
+        e = engine.Engine(root=self.ws)
+        self.assertEqual(e.models_at_once({"loc", "h1", "gone"}, 1, 4), 2)
+        self.assertFalse(e.has_model("gone"))
+        with self.assertRaises(KeyError) as cm:
+            e.model("gone")
+        self.assertIn("gone", str(cm.exception))
+
     def test_hosted_run_beside_local_with_one_slot(self):
         from tuieval import engine
         together = set()

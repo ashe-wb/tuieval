@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: a tuieval window that still listed a model removed or renamed in models.toml crashed with "RuntimeError: generator raised StopIteration". The count of models running at once now skips labels that are gone, and looking up a missing model names it.
+
 ## 0.4.1
 
 - Overview: the Ready / Undecided / Blocked cards show plain bold counts ("6 models") instead of large digits that some terminal fonts drew as hairlines; click a card to see those models in Readiness.
