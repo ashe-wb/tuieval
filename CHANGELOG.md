@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `pi-yours`: when your pi setup includes pi-permission-system, the run gets a copy of its config, for that run only, in which every "ask" rule is "allow" (its denies stay). Unattended runs can't answer its prompts, so it refused every write, edit and shell call and the run measured the extension, not the harness. Your config file is not changed, and the transcript says how many rules were answered yes.
+
 ## 0.5.0
 
 - Built-in agents for [omp](https://github.com/can1357/oh-my-pi) (`agent = "omp-bare"`) and [opencode](https://opencode.ai) (`agent = "opencode-bare"`), beside pi (now also `pi-bare`; `pi` keeps working): each runs on the served model only (every model role pinned to it), sandboxed on macOS, with no user setup and no web tools, so harnesses can be compared on the same tasks. `pi-yours`, `omp-yours` and `opencode-yours` run the same harness with your own config, read-only (sessions and databases are never brought in). The adapters share `tuieval/adapters/common.py`.

@@ -4199,9 +4199,14 @@ if sys.argv[1:] == ["--version"]:
     sys.exit(0)
 cfg = os.environ["PI_CODING_AGENT_DIR"]
 scout = os.path.join(cfg, "agents", "scout.md")
+perm = os.path.join(cfg, "extensions", "pi-permission-system")
 with open(os.environ["FAKE_PI_LOG"], "w") as f:
     json.dump({"argv": sys.argv[1:], "models": json.load(open(os.path.join(cfg, "models.json"))),
-               "scout": open(scout).read() if os.path.exists(scout) else None}, f)
+               "scout": open(scout).read() if os.path.exists(scout) else None,
+               "perm": json.load(open(os.path.join(perm, "config.json"))) if os.path.exists(perm) else None,
+               "perm_entries": sorted(os.listdir(perm)) if os.path.isdir(perm) else None,
+               "extensions": sorted(os.listdir(os.path.join(cfg, "extensions")))
+               if os.path.isdir(os.path.join(cfg, "extensions")) else None}, f)
 
 
 def emit(ev):
@@ -4545,6 +4550,36 @@ class HarnessAdapters(unittest.TestCase):
         self.assertNotIn("--no-extensions", seen["argv"])
         self.assertEqual(list(seen["models"]["providers"]), ["tuieval"])
         self.assertIn("your config", json.loads(read(self.env["TUIEVAL_STATS_FILE"]))["agent"])
+
+    def test_pi_yours_answers_permission_prompts_yes_for_the_run_only(self):
+        """pi-permission-system's "ask" rules would refuse every call in an unattended run; pi --yours gives it a
+        run-only copy of the config with asks as allows, denies kept, and your file untouched."""
+        pkg = os.path.join(self.tmp.name, "pi-pkg")
+        os.makedirs(os.path.join(pkg, "bin"))
+        write(os.path.join(pkg, "package.json"), '{"name": "@example/pi-coding-agent"}')
+        exe = os.path.join(pkg, "bin", "pi")
+        write(exe, f"#!{sys.executable}\n" + FAKE_PI)
+        os.chmod(exe, 0o755)
+        perm = os.path.join(self.home, ".pi", "agent", "extensions", "pi-permission-system")
+        os.makedirs(os.path.join(perm, "logs"))
+        os.makedirs(os.path.join(self.home, ".pi", "agent", "extensions", "other-ext"))
+        write(os.path.join(perm, "index.ts"), "// fake")
+        real = {"debugLog": False, "permission": {"*": "ask", "read": {"*": "allow", "*.env": "deny"},
+                                                  "bash": {"*": "ask", "rm *": "deny"}}}
+        write(os.path.join(perm, "config.json"), json.dumps(real))
+        p = subprocess.run([sys.executable, "-m", "tuieval.adapters.pi", "--yours"], cwd=self.work,
+                           env=dict(self.env, PATH=os.path.join(pkg, "bin") + os.pathsep + self.env["PATH"],
+                                    FAKE_PI_LOG=self.env["FAKE_LOG"]),
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        seen = json.loads(read(self.env["FAKE_LOG"]))
+        self.assertEqual(seen["perm"]["permission"], {"*": "allow", "read": {"*": "allow", "*.env": "deny"},
+                                                      "bash": {"*": "allow", "rm *": "deny"}})
+        self.assertEqual(seen["perm"]["debugLog"], False)
+        self.assertEqual(seen["perm_entries"], ["config.json", "index.ts"])      # no logs from your folder
+        self.assertEqual(seen["extensions"], ["other-ext", "pi-permission-system"])
+        self.assertEqual(json.loads(read(os.path.join(perm, "config.json"))), real)   # yours untouched
+        self.assertIn('2 "ask" rule(s) answered yes', p.stdout)
 
     def test_builtin_agents_are_registered(self):
         import tomllib
