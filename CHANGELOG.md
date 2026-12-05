@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.1
+
 - `pi-yours`: when your pi setup includes pi-permission-system, the run gets a copy of its config, for that run only, in which every "ask" rule is "allow" (its denies stay). Unattended runs can't answer its prompts, so it refused every write, edit and shell call and the run measured the extension, not the harness. Your config file is not changed, and the transcript says how many rules were answered yes.
 
 ## 0.5.0
