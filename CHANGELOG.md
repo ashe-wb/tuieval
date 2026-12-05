@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.0
+
 - Built-in agents for [omp](https://github.com/can1357/oh-my-pi) (`agent = "omp-bare"`) and [opencode](https://opencode.ai) (`agent = "opencode-bare"`), beside pi (now also `pi-bare`; `pi` keeps working): each runs on the served model only (every model role pinned to it), sandboxed on macOS, with no user setup and no web tools, so harnesses can be compared on the same tasks. `pi-yours`, `omp-yours` and `opencode-yours` run the same harness with your own config, read-only (sessions and databases are never brought in). The adapters share `tuieval/adapters/common.py`.
 - Agents report `parse_errors`: tool calls the harness couldn't read (invalid arguments, unknown tools, calls written as text), kept apart from `tool_errors` as a model/harness integration problem.
 - Agent tasks: each hidden test file is a criterion, and results record passed/total per criterion (`agent.criteria`) for partial credit by aspect. `keep_work = true` in pack.toml keeps each run's finished work folder in `artifacts/` for review.
