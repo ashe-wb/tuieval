@@ -4544,6 +4544,164 @@ class HarnessAdapters(unittest.TestCase):
         self.assertFalse({"omp", "opencode"} & names)          # the bare forms say so in their names
         agents = tomllib.loads(read(os.path.join(os.path.dirname(engine.__file__), "builtin.toml")))["agents"]
         self.assertEqual(agents["pi-bare"], agents["pi"])
+class Agree(unittest.TestCase):
+    """tuieval agree: two servers of the same weights walk fixed texts one token at a time and are compared on
+    top-1 agreement and, when both give log-probabilities, KL and perplexity. Fake servers: a llama.cpp-like one
+    with top-k log-probabilities by token id, and a Splash-like one that refuses logprobs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = os.path.join(self.tmp.name, "ws")
+        tuieval(self.tmp.name, "init", self.ws)
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:
+            p.terminate()
+            p.wait(10)
+        self.tmp.cleanup()
+
+    def server(self, label, mode="llama", noise=0.0, shift=0, multimodal=False):
+        port = free_port()
+        self.procs.append(subprocess.Popen([sys.executable, os.path.join(HERE, "agree_server.py"), "--port", str(port),
+                                            "--mode", mode, "--noise", str(noise), "--shift", str(shift)]
+                                           + (["--multimodal"] if multimodal else []),
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=1)
+                break
+            except OSError:
+                time.sleep(0.1)
+        with open(os.path.join(self.ws, "models.toml"), "a") as f:
+            f.write(f'\n[servers.s_{label}]\nurl = "http://127.0.0.1:{port}"\n')
+        tuieval(self.ws, "add", "m", "--server", f"s_{label}", "--label", label)
+
+    def agree(self, *args, check=True):
+        return tuieval(self.ws, "agree", *args, "--texts", "prose", "--stride", "40", check=check)
+
+    def result(self, a, b):
+        return json.loads(read(os.path.join(self.ws, "results", "agreement", f"{a}__vs__{b}.json")))
+
+    def test_identical_servers_agree_everywhere(self):
+        self.server("a")
+        self.server("b")
+        out = self.agree("a", "b").stdout
+        self.assertIn("top-1 agreement 100.00%", out)
+        t = self.result("a", "b")["texts"]["prose"]
+        self.assertEqual((t["top1_agree"], t["compared_by"], t["same_tokenization"]), (1.0, "id", True))
+        self.assertAlmostEqual(t["kl_mean"], 0.0, places=9)
+        self.assertAlmostEqual(t["ppl_a"], t["ppl_b"], places=9)
+        self.assertNotIn("first_difference", t)
+        self.assertIn("reusing the saved walk", self.agree("a", "b").stdout)       # saved walks are reused
+
+    def test_noisy_server_disagrees_with_kl(self):
+        self.server("a")
+        self.server("b", noise=1.5)
+        self.agree("a", "b")
+        t = self.result("a", "b")["texts"]["prose"]
+        self.assertLess(t["top1_agree"], 1.0)
+        self.assertGreater(t["kl_mean"], 0.0)
+        self.assertIn("first_difference", t)
+
+    def test_llama_with_a_vision_projector_uses_its_own_completion_endpoint(self):
+        """llama.cpp with an mmproj refuses token-id prompts on /v1/completions ("type must be string, but is
+        array"); agree falls back to its /completion, with the same ids and log-probabilities."""
+        self.server("a", multimodal=True)
+        self.server("b")
+        self.agree("a", "b")
+        t = self.result("a", "b")["texts"]["prose"]
+        self.assertEqual((t["top1_agree"], t["compared_by"]), (1.0, "id"))
+        self.assertAlmostEqual(t["kl_mean"], 0.0, places=9)
+
+    def test_server_without_logprobs_gives_top1_only(self):
+        self.server("a")
+        self.server("s", mode="splash")
+        out = self.agree("a", "s").stdout
+        self.assertIn("s reports no log-probabilities: top-1 agreement only", out)
+        r = self.result("a", "s")
+        self.assertEqual(r["logprobs"], [True, False])
+        t = r["texts"]["prose"]
+        self.assertEqual((t["top1_agree"], t["compared_by"]), (1.0, "text"))
+        self.assertNotIn("kl_mean", t)
+
+    def test_tokenizer_difference_is_reported_and_b_walks_a_ids(self):
+        self.server("a")
+        self.server("b", shift=1)
+        out = self.agree("a", "b").stdout
+        self.assertIn("TOKENIZATION DIFFERS", out)
+        self.assertFalse(self.result("a", "b")["texts"]["prose"]["same_tokenization"])
+
+    def test_unknown_model_and_text(self):
+        self.server("a")
+        p = tuieval(self.ws, "agree", "a", "nope", check=False)
+        self.assertIn("unknown model", p.stderr)
+        self.server("b")
+        p = tuieval(self.ws, "agree", "a", "b", "--texts", "poetry", check=False)
+        self.assertIn("no built-in text 'poetry'", p.stderr)
+
+    def test_tui_compares_two_ticked_models_and_lists_saved(self):
+        self.server("a")
+        self.server("b", noise=1.5)
+        code = textwrap.dedent("""
+            import asyncio, json, time
+            from tuieval.tui import EvalsApp, AgreeScreen, AgreementsScreen
+            from textual.widgets import Log
+            async def go():
+                app = EvalsApp({})
+                async with app.run_test(size=(160, 50)) as pilot:
+                    await pilot.pause()
+                    s = app.screen
+                    s.selected_models = {"a"}
+                    await pilot.press("g")                     # one ticked: a warning, nothing starts
+                    await pilot.pause()
+                    one = type(app.screen).__name__
+                    s.selected_models = {"a", "b"}
+                    await pilot.press("g")
+                    await pilot.pause()
+                    await pilot.press("y")
+                    deadline = time.time() + 120
+                    while time.time() < deadline:
+                        await pilot.pause(0.2)
+                        if isinstance(app.screen, AgreeScreen) and not app.screen.running:
+                            break
+                    ag = app.screen
+                    lines = list(ag.query_one("#agree-log", Log).lines)
+                    summary = ag.summary
+                    await pilot.press("escape")
+                    await pilot.pause()
+                    app.screen.selected_models = set()
+                    await pilot.press("g")
+                    await pilot.pause(0.5)
+                    listed = isinstance(app.screen, AgreementsScreen) and len(app.screen.items) == 1
+                    report = list(app.screen.query_one("#agree-report", Log).lines)
+                    print(json.dumps({"one": one, "summary": summary, "lines": lines, "listed": listed,
+                                      "report": report}))
+            asyncio.run(go())
+        """)
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=240,
+                           env=dict(os.environ, TUIEVAL_HOME=self.ws, TUIEVAL_DETECT_PORTS=""))
+        out = json.loads(p.stdout.strip().splitlines()[-1]) if p.stdout.strip() else p.stderr
+        self.assertIsInstance(out, dict, out)
+        self.assertEqual(out["one"], "SetupScreen")
+        self.assertTrue(out["summary"].startswith("Top-1 agreement"), out["summary"])
+        self.assertIn("mean KL", out["summary"])
+        self.assertTrue(any("a  vs  b" in l for l in out["lines"]), out["lines"][-12:])
+        self.assertTrue(out["listed"])
+        self.assertTrue(any("top-1 agreement" in l for l in out["report"]), out["report"])
+
+    def test_kl_and_compare_math(self):
+        from tuieval import agree
+        p = {"x": 0.5, "y": 0.5}
+        self.assertAlmostEqual(agree.kl(p, p), 0.0)
+        self.assertAlmostEqual(agree.kl({"x": 1.0}, {"x": 0.5, "y": 0.5}), math.log(2))
+        step = lambda i, lp: {"text": chr(65 + i), "id": i, "top": [[i, lp], [i + 1, math.log(1 - math.exp(lp))]], "by": "id"}
+        a = {"ids": [0, 1, 2, 3], "positions": [1, 2, 3], "steps": [step(1, -0.1), step(2, -0.1), step(3, -0.1)]}
+        b = {"ids": [0, 1, 2, 3], "positions": [1, 2, 3], "steps": [step(1, -0.1), step(9, -0.1), step(3, -0.2)]}
+        r = agree.compare_text(a, b)
+        self.assertAlmostEqual(r["top1_agree"], 2 / 3)
+        self.assertEqual(r["first_difference"]["position"], 2)
+        self.assertEqual((r["correct_top1_a"], r["correct_top1_b"]), (1.0, 2 / 3))
 
 
 class ContextBench(unittest.TestCase):

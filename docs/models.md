@@ -180,6 +180,42 @@ The result is saved in `tuning/<machine>/<model>.ctx.toml`: the context, the mem
 
 tuieval sets the context through `{ctx}` in the server's `cmd`, or through its `ctx_flag`. For a server with neither (one already running, or one that sizes itself), `--ctx` only checks the `max_context` its model declares, with one try, and saves nothing.
 
+## Do two servers compute the same model?
+
+`tuieval agree <a> <b>` compares two model entries that serve the **same weights** on different engines or
+settings: llama.cpp against Splash, f16 against q8_0 KV, an old build against a new one. It isolates the engines'
+numerics (kernels, KV and state precision) from everything else: prompts are raw token ids, generation is greedy,
+and no chat template, tool parsing or sampling is involved. To compare templates and sampling, run packs on both
+entries and use `tuieval compare`.
+
+```
+tuieval agree unsloth--qwen4-35b-a3b-ud-q8_k_xl-high-llama unsloth--qwen4-35b-a3b-ud-q8_k_xl-high-splash
+tuieval agree a b --texts code --stride 4        # one built-in text, every 4th position
+tuieval agree a b --text notes/transcript.txt    # walk your own text too
+```
+
+In the TUI: tick the two models in Setup and press **g**; the comparison runs in its own screen (it queues behind a
+run or tune that's going) and ends with the report. **g** with no model ticked lists the saved comparisons.
+
+- **How:** each server in turn (one at a time, under the machine lock, after the same memory check as a run)
+  tokenizes the texts with its own `/tokenize`, then walks them: at each position it gets the text so far as token
+  ids on `/v1/completions` and returns one greedy token, with the top-20 log-probabilities when it can. The
+  server's prefix cache makes each step about one token of work, so a few thousand positions take minutes.
+- **Top-1 agreement:** the share of positions where both servers pick the same next token. Every server can do
+  this, including Splash (which gives no log-probabilities). Identical numerics agree almost everywhere; a KV or
+  kernel precision difference shows as disagreements at near-ties. The first disagreement is shown with the text
+  before it.
+- **KL and perplexity:** when both servers give log-probabilities (llama.cpp does): the mean and 95th-percentile KL
+  divergence between their next-token distributions over both top-20 lists (the rest of each distribution lumped
+  into one bucket, so an approximation, not the full vocabulary), and each server's perplexity on the text's
+  actual tokens where both lists contain them. For llama.cpp against llama.cpp, `llama-perplexity
+  --kl-divergence-base` compares the full vocabulary exactly.
+- **Tokenization:** both servers must split the texts into the same token ids. If they don't, the report says so
+  and the second server walks the first one's ids.
+- **Built-in texts:** `code` (Python), `prose` (documentation) and `logs` (JSON log lines), about 1,500 tokens
+  each. Walks are saved in `results/agreement/raw/<label>.json` and reused while the server command, the texts and
+  the settings stay the same (`--fresh` walks again); the comparison is `results/agreement/<a>__vs__<b>.json`.
+
 ## Exporting to the pi coding agent
 
 `tuieval export pi <model>` makes pi serve a model the way the evals did: the same file, the output-affecting flags, the context from the fit check, the model's sampling, and the speed flags tuned on this machine. `tuieval tune <model> --export-pi` does it right after tuning.

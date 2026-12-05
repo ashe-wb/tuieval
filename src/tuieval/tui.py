@@ -507,6 +507,8 @@ Packs with stop_early = true in pack.toml always do this. A later Certify fills 
   e  pick which tests of the highlighted pack run       p  save or load a selection (preset)
   t  tune the ticked models' speed flags here (after   x  hide or unhide a model
      a first run)
+  g  with 2 models ticked: do their servers compute the same tokens? (tuieval agree: same weights on two
+     engines or settings); with none ticked: the saved comparisons
   w  runs and queue of this session                     q  quit
 
 Something not working? In a terminal: [b]tuieval doctor[/b] checks servers, models and keys.""",
@@ -560,6 +562,16 @@ More in the terminal: tuieval compare (--pairwise: is a difference real), tuieva
 tuieval items (test quality).
 
 [b]Keys[/b]  esc back · ctrl+r refresh · w runs · i settings warnings in full""",
+    "AgreeScreen": """[b]Do two servers compute the same model?[/b] (tuieval agree)
+
+Two model entries that serve the same weights (llama.cpp and Splash, two KV types, two builds) each walk three
+fixed texts one token at a time: raw token ids, greedy, no chat template or sampling. One server at a time,
+after a memory check. The report shows how often they pick the same next token (any server, Splash included),
+where they first differ, and, when both give log-probabilities, KL divergence and perplexity. Saved walks are
+reused while a server's command and settings stay the same. See docs/models.md.
+
+[b]Keys[/b]
+  c  cancel          w  runs and queue          esc  back to Setup (it keeps going)""",
     "TuneScreen": """[b]Tuning speed flags[/b]
 
 tuieval tries speed-only server flags (batch sizes, flash attention, speculative decoding …) on this
@@ -762,6 +774,7 @@ class SetupScreen(Screen):
         Binding("p", "presets", "Presets", show=False),
         Binding("e", "pick_tests", "Pick tests"),
         Binding("t", "tune", "Tune speed"),
+        Binding("g", "agree", "Agree", show=False),
         Binding("r", "results", "Results"),
         Binding("x", "hide_model", "Hide/unhide", show=False),
         Binding("w", "runs", "Runs"),
@@ -1325,6 +1338,32 @@ class SetupScreen(Screen):
             f"Tune {', '.join(labels)} on {e.machine().id}? About 8-15 server starts per model "
             f"(~20-30 min each for a large model).{later}"), confirmed)
 
+    def action_agree(self):
+        e = self.app.engine
+        labels = [m["label"] for m in e.cfg["models"] if m["label"] in self.selected_models]
+        if not labels:
+            self.app.push_screen(AgreementsScreen())
+            return
+        if len(labels) != 2:
+            self.notify("Tick exactly two models that serve the same weights (or none, to see saved comparisons).",
+                        severity="warning")
+            return
+        a, b = labels
+        files = {engine.expand(e.model(x).get("model", "")) for x in labels}
+        note = ("" if len(files) == 1 else
+                "\n\n[yellow]Their model files differ[/yellow], so the comparison mixes the weights' difference with "
+                "the engines'. agree is meant for the same weights on two servers or settings.")
+        later = (f"\n\n{self.app.busy_text()}: this goes in the queue as #{len(self.app.queue) + 1}."
+                 if self.app.is_busy() else "")
+
+        def confirmed(yes):
+            if yes:
+                self.app.start_or_queue(QueuedAgree(a, b))
+        self.app.push_screen(ConfirmScreen(
+            f"Compare {a} (reference) with {b}? Each server in turn walks three built-in texts one token at a time "
+            f"(one server at a time, after a memory check): a few minutes per model once it has loaded, longer for "
+            f"a slow one. Saved walks are reused.{note}{later}"), confirmed)
+
     @on(Button.Pressed, "#add")
     def action_add_model(self):
         def done(label):
@@ -1467,6 +1506,163 @@ class TuneScreen(Screen):
         if self.running:
             self.notify("Tuning keeps going; the header shows its progress. Press w to come back.")
         self.app.back_to_setup(clear_models=True)
+
+
+# ------------------------------------------------------------------ agree
+class AgreeScreen(Screen):
+    """Runs agree.py for two models (one server at a time) and shows its progress, then the comparison."""
+    BINDINGS = [
+        Binding("c", "cancel", "Cancel", priority=True),
+        Binding("w", "runs", "Runs", priority=True),
+        Binding("escape", "back", "Setup", priority=True),
+        Binding("q", "back", "Back", show=False, priority=True),
+    ]
+    kind = "Agree"
+
+    def __init__(self, a, b):
+        super().__init__()
+        self.a, self.b = a, b
+        self.running = True
+        self.started = time.time()
+        self.summary = ""
+        self.waiting = None
+        self.last = ""
+
+    def check_action(self, action, parameters):
+        return self.running if action == "cancel" else True
+
+    def live_text(self):
+        if self.waiting:
+            return "Agree waiting for another tuieval window"
+        return f"Agree {self.a} vs {self.b} · {fmt_secs(time.time() - self.started)}"
+
+    def session_line(self):
+        what = f"{time.strftime('%H:%M', time.localtime(self.started))}  Agree  {self.a} vs {self.b}"
+        if self.running:
+            return f"{what}  ● waiting for another tuieval window" if self.waiting else f"{what}  ● running"
+        return f"{what}  {self.summary}"
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(id="agree-status")
+        yield Log(id="agree-log", max_lines=5000)
+        yield Footer()
+
+    def on_mount(self):
+        self.status(f"Comparing {self.a} (reference) with {self.b}: each server walks the built-in texts one token "
+                    "at a time, greedy, raw token ids. c cancels.")
+        self.app.start_agree(self.a, self.b, self.on_engine_event, self.finished)
+
+    def status(self, text):
+        self.query_one("#agree-status", Static).update(text)
+
+    def write(self, text):
+        self.query_one("#agree-log", Log).write_line(text)
+
+    def on_engine_event(self, kind, **d):
+        if self.app.closing:
+            return
+        if kind in ("agree_progress", "agree_report", "model_failed", "model_ready", "server_log", "server_stall",
+                    "machine_busy", "machine_free", "model_loading"):
+            self.app.call_from_thread(self.handle, kind, d)
+
+    def handle(self, kind, d):
+        if kind == "machine_busy":
+            self.waiting = d["holder"]
+            msg = engine.holder_text(d["holder"])
+            self.status(f"[yellow]Waiting:[/yellow] {msg}. c cancels.")
+            self.write("waiting: " + msg)
+        elif kind == "machine_free":
+            self.waiting = None
+            self.started = time.time()
+            self.write("the machine is free; starting")
+        elif kind == "model_loading":
+            self.write(f"\n━━ {d.get('label', '')}: starting the server")
+        elif kind == "model_ready":
+            self.write(f"    ready after {d['load_s']:.0f}s" if d.get("load_s") else "    ready")
+        elif kind == "server_stall":
+            self.write("    STALL: " + d["message"])
+        elif kind == "server_log":
+            self.write("    | " + d["line"][:160])
+        elif kind == "agree_progress":
+            if not d.get("progress"):          # position counts update the status line only
+                self.write(d["message"])
+            self.status(d["message"] + "  c cancels.")
+        elif kind == "agree_report":
+            self.write("")
+            for line in d["lines"]:
+                self.write(line)
+            self.query_one("#agree-log", Log).scroll_end(animate=False)
+
+    def finished(self, summary):
+        self.running = False
+        self.summary = summary
+        self.status(summary + "  Esc goes back.")
+        self.write("\n" + summary)
+        self.refresh_bindings()
+        self.app.refresh_live()
+        self.notify(summary + ("" if self.is_current else "  Press w to open it."), timeout=10)
+        self.app.session_finished(self)
+
+    def action_cancel(self):
+        if self.running:
+            def stop():
+                self.app.engine.cancel()
+                self.status("Cancelling… (stopping the server)")
+            self.app.ask_cancel("Cancel the comparison? A model already walked keeps its saved walk.", stop,
+                                confirm=False)
+
+    def action_runs(self):
+        self.app.open_sessions()
+
+    def action_back(self):
+        if self.running:
+            self.notify("The comparison keeps going; the header shows its progress. Press w to come back.")
+        self.app.back_to_setup(clear_models=True)
+
+
+class QueuedAgree:
+    kind = "Agree"
+
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+        self.queued = time.time()
+        self.title = f"Agree  {a} vs {b}"
+
+    def line(self):
+        return f"{self.title}  [dim]queued {time.strftime('%H:%M', time.localtime(self.queued))}[/dim]"
+
+    def make(self, eng):
+        return AgreeScreen(self.a, self.b), None
+
+
+class AgreementsScreen(ModalScreen):
+    """The saved comparisons (results/agreement/*.json): pick one to read its report."""
+    BINDINGS = [Binding("escape", "cancel", "Close")]
+
+    def compose(self) -> ComposeResult:
+        from . import agree
+        self.items = agree.saved(self.app.engine)
+        with Vertical(id="agreements"):
+            yield Static("[b]Saved comparisons[/b] (tuieval agree). Tick two models in Setup and press g to make one. "
+                         "Esc closes.")
+            if self.items:
+                yield OptionList(*[f"{r['a']}  vs  {r['b']}   [dim]{r.get('date', '')}  top-1 agreement "
+                                   f"{r['overall']['top1_agree']:.2%}[/dim]" for r in self.items], id="agree-list")
+            else:
+                yield Static("[dim]None yet.[/dim]")
+            yield Log(id="agree-report", max_lines=400)
+
+    @on(OptionList.OptionHighlighted, "#agree-list")
+    def show(self, event):
+        from . import agree
+        log = self.query_one("#agree-report", Log)
+        log.clear()
+        for line in agree.report(self.items[event.option_index]):
+            log.write_line(line)
+
+    def action_cancel(self):
+        self.dismiss(None)
 
 
 # ------------------------------------------------------------------ add model
@@ -4541,6 +4737,34 @@ class EvalsApp(App):
             if not self.closing:
                 self.call_from_thread(finished, summary)
         self.worker = threading.Thread(target=work, name="tune")
+        self.worker.start()
+
+    def start_agree(self, a, b, on_event, finished):
+        """Compare two models' servers (agree.py) on a worker thread; finished(summary) on the UI thread."""
+        from . import agree
+        e = self.engine
+        e.on_event = on_event
+        e._cancel.clear()
+        e._skip.clear()
+
+        def work():
+            summary = ""
+            try:
+                with e.machine_lock(f"agree: {a} vs {b}"):
+                    res, path = agree.run(e, a, b, agree.corpus(),
+                                          emit=lambda **d: on_event("agree_progress", **d))
+                    on_event("agree_report", lines=agree.report(res) + [f"saved {os.path.relpath(path, e.root)}"])
+                    summary = f"Top-1 agreement {res['overall']['top1_agree']:.2%}" + (
+                        f", mean KL {res['overall']['kl_mean']:.4f}" if "kl_mean" in res["overall"] else "") + "."
+            except engine.Cancelled:
+                summary = "Cancelled."
+            except engine.ModelFailed as ex:
+                summary = f"Not compared: {ex}"
+            except Exception as ex:  # never leave the screen hanging
+                summary = f"Not compared: unexpected error: {ex!r}"
+            if not self.closing:
+                self.call_from_thread(finished, summary)
+        self.worker = threading.Thread(target=work, name="agree")
         self.worker.start()
 
     def start_run(self, jobs, on_event, parallel=None):

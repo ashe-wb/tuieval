@@ -1,0 +1,67 @@
+# Models, servers and machines
+
+Everything about models lives in your workspace's `models.toml`. `tuieval init` writes a short one; three servers are built in and ready to use (their full definitions are at the end of this page, under [Built-in servers and defaults](#built-in-servers-and-defaults)):
+
+| server | what it is |
+|---|---|
+| `llama` | [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`, started by tuieval for each GGUF model, with a per-machine fit check and speed tuning |
+| `local` | any OpenAI-compatible server that's already running (LM Studio, Ollama, vLLM, a remote box): just a `url` |
+| `openrouter` | any model on [OpenRouter](https://openrouter.ai/models), named at run time, pinned to one provider endpoint |
+
+## Adding models
+
+```bash
+tuieval add ~/models/Some-Model-Q4_K_M.gguf --tags 9b,dense,q4      # GGUF -> llama
+tuieval add ~/models/Some-Model-Q4_K_M.gguf --no-think              # same model, thinking off (label …-nothink)
+tuieval add ~/models/VL-Q4.gguf --mmproj ~/models/VL-mmproj.gguf    # vision model
+tuieval add                                                          # pick from the models on servers already running
+tuieval add qwen3:8b                                                 # finds the running server that has it
+tuieval scan --add                                                   # every new GGUF under model_dirs
+tuieval list                                                         # models; hidden ones listed separately
+tuieval remove --hidden                                              # clean up every hidden model
+```
+
+`tuieval remove <model>` (or `--hidden` for every model hidden with `x` in the TUI) takes a model out of the workspace: its `models.toml` block (with the comment right above it), its results, smoke results and tuning profiles, and its hidden mark. It shows what it will do and asks first. Nothing is deleted: everything moves to `removed/<model>-<time>/`, with the `models.toml` block saved as `models.toml-entry.txt`, so you can put it back by hand.
+
+In the TUI, `a` adds a model and `m` scans your model folders. Each model is one `[[models]]` block:
+
+| field | meaning |
+|---|---|
+| `server` | which `[servers.*]` block serves it |
+| `model` | GGUF path (llama) or model id (other servers) |
+| `label` | names `results/<label>/`; default: the file or repo name, lowercased. Never rename a label that has results. |
+| `served_name` | the model name sent with each request (default: the label for llama, the model id elsewhere) |
+| `vision`, `mmproj` | the model reads images; `mmproj` is llama's vision projector and implies `vision` |
+| `draft` | a separate drafter file for speculative decoding. Tune options that take one are offered to this model (see [Tuning](#tuning)) |
+| `thinking = false` | run with thinking off |
+| `tags = [...]` | filter by them in the TUI and with `--tags` |
+| `sampling = {...}` | override `[sampling]` for this model |
+| `server_args = [...]` | extra server flags (treated as answer-changing) |
+| `ctx` (llama) | cap the context; the fit check may lower it further per machine |
+| `max_context` (other servers) | the context the server provides; packs whose prompts need more are skipped |
+| `kv_type` (llama) | e.g. `"q8_0"`: a quantized KV cache, which makes it a different model (give it its own label) |
+| `tools = false` | packs that need tool calling are skipped |
+| `base` | for a fine-tune: the label of its base model, compared in Results → Insights |
+
+Results record the settings each model actually ran with, and the results screen notes any differences between models.
+
+## OpenRouter
+
+OpenRouter models need no block. Name any model from openrouter.ai/models when you run, e.g. `tuieval run --tier smoke --only openrouter:qwen/qwen3-235b-a22b-2507`. In the TUI, tick **+ openrouter: any model** at the bottom of the model list and pick from the live list (filter by typing; it shows context and price), or press `a` and type `openrouter:<model id>`. A wrong id is refused with the closest matches.
+
+- Needs `OPENROUTER_API_KEY` exported in the shell that starts tuieval. A plain `tuieval run` never includes OpenRouter models, since they cost money.
+- Vision, tool calling and context size come from OpenRouter's model list; packs the model can't do are skipped.
+- **One provider per model.** Left alone, OpenRouter spreads requests over providers running different quantizations. `pin_endpoint = true` picks one endpoint per model (closest to the released weights first: bf16 > fp8 > undeclared > lower; then tool and sampling support, uptime and price), sends every request only there with no fallback, keeps it while it's offered, and records it with the results. Answers from any other provider aren't counted. Endpoint lists are cached for an hour in `~/.cache/tuieval/endpoints.json` (or `$XDG_CACHE_HOME`); delete it to fetch them again.
+- Hosted providers cache shared prompt openings and that can't be switched off. It doesn't change answers, but those answers (⟲ in the run) are left out of TTFT and prompt-speed numbers.
+- To keep providers that store or train on prompts (and could learn your tests) out entirely, add `request = { provider = { data_collection = "deny" } }` under `[servers.openrouter]`.
+
+## Every answer is independent
+
+Each request is a fresh single-turn conversation: the system prompt and one question, never an earlier answer. Repeats go round by round, each round asking the tests in its own fixed shuffled order, so a question never follows itself. The llama server is told not to reuse earlier prompts (`request = { cache_prompt = false }`). Each answer records the messages sent and any prompt tokens the server reports reusing, and the run warns if that's ever not 0. If a question gets the exact same long answer twice with sampling on, the run flags it as a probable cached response. `tuieval selftest` checks all of this.
+
+## Answer-changing vs speed-only flags
+
+The best server flags differ per model and per machine, so tuieval splits them by what they change:
+
+| Changes **answers**: same everywhere, part of each result's fingerprint | Changes **only speed**: tuned per model per machine |
+|---|---|
