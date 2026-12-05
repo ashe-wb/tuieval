@@ -16,6 +16,8 @@ ap.add_argument("--mode", choices=["llama", "splash"], default="llama")
 ap.add_argument("--noise", type=float, default=0.0)
 ap.add_argument("--name", default="m")
 ap.add_argument("--shift", type=int, default=0)
+ap.add_argument("--multimodal", action="store_true",
+                help="as llama.cpp with an mmproj: /v1/completions refuses token-id prompts; /completion takes them")
 A = ap.parse_args()
 V = 64          # vocabulary: token id t is the character chr(32 + t)
 
@@ -55,7 +57,22 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/tokenize":
             ids = [min(V - 1, max(0, ord(c) - 32)) + A.shift for c in body["content"]]
             return self.send(200, {"tokens": ids})
+        if self.path == "/completion" and A.mode == "llama":
+            prefix = body["prompt"]
+            p = softmax(logits(prefix))
+            order = sorted(range(V), key=lambda v: -p[v])
+            k = int(body.get("n_probs") or 0)
+            tok = order[0]
+            out = {"content": chr(32 + tok)}
+            if k:
+                out["completion_probabilities"] = [{
+                    "id": tok, "token": chr(32 + tok), "logprob": math.log(p[tok]),
+                    "top_logprobs": [{"id": v, "token": chr(32 + v), "logprob": math.log(p[v])} for v in order[:k]]}]
+            return self.send(200, out)
         if self.path == "/v1/completions":
+            if A.multimodal and isinstance(body.get("prompt"), list):
+                return self.send(400, {"error": {"code": 400, "type": "invalid_request_error",
+                                                 "message": "[json.exception.type_error.302] type must be string, but is array"}})
             if A.mode == "splash" and "logprobs" in body:
                 return self.send(400, {"error": {"message": "logprobs is not supported"}})
             prefix = body["prompt"]

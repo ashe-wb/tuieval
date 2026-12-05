@@ -83,6 +83,7 @@ class Scorer:
         self.base, self.model_id, self.headers = base_url.rstrip("/"), model_id, dict(headers or {})
         self.top_k, self.extra = top_k, dict(extra or {})
         self.logprobs = None      # unknown until the first step
+        self.native = False       # llama.cpp's own /completion instead of /v1/completions (see step)
 
     def tokenize(self, text):
         d = _post(self.base + "/tokenize", {"content": text, "add_special": True}, self.headers)
@@ -94,12 +95,19 @@ class Scorer:
     def step(self, prefix):
         """{"text": str, "id": int|None, "top": [[key, logprob], ...] | None, "by": "id"|"text"} for the token the
         server picks after prefix (a list of token ids)."""
+        if self.native:
+            return self._native_step(prefix)
         body = {"model": self.model_id, "prompt": list(prefix), "max_tokens": 1, "temperature": 0.0, **self.extra}
         if self.logprobs is not False:
             body["logprobs"] = self.top_k
         try:
             d = _post(self.base + "/v1/completions", body, self.headers)
         except engine_mod.ModelFailed as e:
+            if "must be string, but is array" in str(e):
+                # llama.cpp with a vision projector (mmproj) loaded reads /v1/completions' prompt as a string only
+                # (handle_completions_impl, b9fcf77a4); its own /completion takes token ids
+                self.native = True
+                return self._native_step(prefix)
             if self.logprobs is None and "logprobs" in str(e):
                 self.logprobs = False          # e.g. Splash: "logprobs is not supported"
                 return self.step(prefix)
@@ -119,6 +127,23 @@ class Scorer:
         elif isinstance(lp, dict) and lp.get("top_logprobs"):     # the legacy OpenAI shape: [{token: logprob}]
             first = lp["top_logprobs"][0] or {}
             out["top"] = [[k, v] for k, v in sorted(first.items(), key=lambda kv: -kv[1])]
+        if self.logprobs is None:
+            self.logprobs = out["top"] is not None
+        return out
+
+
+    def _native_step(self, prefix):
+        """llama.cpp's /completion: the same token ids, one greedy token, n_probs top log-probabilities."""
+        body = {"prompt": list(prefix), "n_predict": 1, "temperature": 0.0, "n_probs": self.top_k, **self.extra}
+        d = _post(self.base + "/completion", body, self.headers)
+        probs = d.get("completion_probabilities") or []
+        out = {"text": d.get("content") or "", "id": None, "top": None, "by": "text"}
+        if probs:
+            tok = probs[0]
+            out["id"] = tok.get("id")
+            top = tok.get("top_logprobs") or []
+            out["top"] = [[t["id"], t.get("logprob")] for t in top if "id" in t] or None
+            out["by"] = "id" if out["id"] is not None and out["top"] else "text"
         if self.logprobs is None:
             self.logprobs = out["top"] is not None
         return out

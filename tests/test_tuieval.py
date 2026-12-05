@@ -4298,10 +4298,11 @@ class Agree(unittest.TestCase):
             p.wait(10)
         self.tmp.cleanup()
 
-    def server(self, label, mode="llama", noise=0.0, shift=0):
+    def server(self, label, mode="llama", noise=0.0, shift=0, multimodal=False):
         port = free_port()
         self.procs.append(subprocess.Popen([sys.executable, os.path.join(HERE, "agree_server.py"), "--port", str(port),
-                                            "--mode", mode, "--noise", str(noise), "--shift", str(shift)],
+                                            "--mode", mode, "--noise", str(noise), "--shift", str(shift)]
+                                           + (["--multimodal"] if multimodal else []),
                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         for _ in range(100):
             try:
@@ -4339,6 +4340,16 @@ class Agree(unittest.TestCase):
         self.assertLess(t["top1_agree"], 1.0)
         self.assertGreater(t["kl_mean"], 0.0)
         self.assertIn("first_difference", t)
+
+    def test_llama_with_a_vision_projector_uses_its_own_completion_endpoint(self):
+        """llama.cpp with an mmproj refuses token-id prompts on /v1/completions ("type must be string, but is
+        array"); agree falls back to its /completion, with the same ids and log-probabilities."""
+        self.server("a", multimodal=True)
+        self.server("b")
+        self.agree("a", "b")
+        t = self.result("a", "b")["texts"]["prose"]
+        self.assertEqual((t["top1_agree"], t["compared_by"]), (1.0, "id"))
+        self.assertAlmostEqual(t["kl_mean"], 0.0, places=9)
 
     def test_server_without_logprobs_gives_top1_only(self):
         self.server("a")
