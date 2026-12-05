@@ -32,6 +32,8 @@ The agent learns the rest from its environment:
   TUIEVAL_STATS_FILE   where it may write its stats as JSON when it finishes (all optional):
                          agent ("name version"), turns, input_tokens, output_tokens, tool_calls,
                          tool_errors (failed edits, bad tool calls; not commands that exit nonzero),
+                         parse_errors (calls the harness couldn't read: model/harness format mismatch),
+                         retries (failed responses the harness asked again on its own),
                          ran_tests, stop ("done", "turn limit" or "error"), final_message,
                          server_error: the model's server failed, not the model (the task isn't counted
                          and is asked again), and subagent_calls, subagent_tasks, subagent_failed,
@@ -65,8 +67,10 @@ HIDDEN_RE = re.compile(r"\.?_hidden\b")   # junit names of the hidden tests (a c
 # built-in pi-scouts agent's scouts
 SUBAGENT_KEYS = ("subagent_calls", "subagent_tasks", "subagent_failed", "subagent_turns", "subagent_input_tokens",
                  "subagent_output_tokens")
-STATS_KEYS = ("agent", "turns", "input_tokens", "output_tokens", "tool_calls", "tool_errors", "ran_tests", "stop",
-              "final_message", "server_error", *SUBAGENT_KEYS)
+# parse_errors: tool calls the harness couldn't use because of their format (template or parser mismatch between
+# model and harness), counted apart from tool_errors so an integration problem isn't read as a weak agent
+STATS_KEYS = ("agent", "turns", "input_tokens", "output_tokens", "tool_calls", "tool_errors", "parse_errors",
+              "retries", "ran_tests", "stop", "final_message", "server_error", *SUBAGENT_KEYS)
 
 
 class AgentError(Exception):
@@ -291,8 +295,20 @@ def grade(test, work, python):
     # a module that no longer imports shows as a collection error: a nonzero exit, never a pass
     ok = bool(hidden) and not failed and p.returncode == 0
     return {"pass": ok, "score": round(passed_hidden / len(hidden), 4) if hidden else 0.0,
-            "visible": frac(visible), "hidden": frac(hidden), "failed": failed,
+            "visible": frac(visible), "hidden": frac(hidden), "failed": failed, "criteria": criteria(hidden),
             "output": (p.stdout[-6000:] + p.stderr[-2000:]).strip()}
+
+
+def criteria(hidden):
+    """{criterion: "passed/total"} from the hidden tests, one criterion per hidden test file:
+    hidden/test_hidden_<criterion>.py (a task whose hidden tests are one file has one criterion). Lets a task
+    give partial credit per aspect of quality (correctness, scope, report facts...) beside the overall score."""
+    groups = {}
+    for name, v in hidden.items():
+        module = name.split(".")[1] if name.count(".") >= 2 else "hidden"
+        crit = re.sub(r"^test_hidden_?", "", module) or "hidden"
+        groups.setdefault(crit, []).append(v == "pass")
+    return {k: f"{sum(v)}/{len(v)}" for k, v in sorted(groups.items())}
 
 
 def reason(g, stop, edited, exit_code, stats):

@@ -42,6 +42,7 @@ python = "agentic/.venv/bin/python"   # optional: the Python the tasks run with 
 minutes = 15              # optional: default time limit per task
 max_turns = 40            # optional: default turn limit per task
 min_context = 32768       # optional: context a model needs for this pack (default 32768)
+keep_work = true          # optional: keep each run's finished folder in artifacts/ (default false)
 
 [certify]
 repeat = 1
@@ -60,6 +61,14 @@ max_turns = 40
 
 - **Python:** the pack's Python must have pytest installed, plus whatever the tasks import. Without a `python` setting, tuieval's own interpreter is used (`pipx inject tuieval pytest` adds pytest to a pipx install).
 - **Fingerprint:** it covers each task's `task.md`, its limits and every file under `repo/` and `hidden/`. Editing any of them reruns that pack. The description, category and difficulty are labels only.
+- **Criteria:** each hidden test file is one criterion: `hidden/test_hidden_numbers.py` is `numbers`. A result
+  records each criterion's passed/total (`agent.criteria`), beside the overall score (the share of hidden tests
+  passed). A task can check several aspects of quality this way, such as correctness, scope or a report's facts,
+  and give partial credit for each. Tests a criterion shares go in `hidden/conftest.py`.
+- **Kept work:** with `keep_work = true`, each run's finished work folder is copied to
+  `artifacts/<label>/<pack>/<task>/r<repeat>/` (without `.git`, caches and virtual environments; files over 5 MB
+  and anything past 50 MB are listed in `_omitted.txt` instead), so you can review what an agent made, not just
+  whether it passed. The result row names the folder (`agent.work_saved`).
 - **Selftest:** `tuieval selftest <pack>` checks three things for every task: the untouched `repo/` fails, `solution/` passes, and every `wrong/<name>/` fails. A task that passes untouched, or a wrong fix that passes, can't tell good agents from bad ones.
 
 ## The agent
@@ -76,14 +85,24 @@ agent = "my-agent"
 
 The agent's name and command are part of an agent pack's settings, so changing the command reruns the pack. The agent's version isn't: each answer records it, and `tuieval compare` marks a pack that ran on more than one version as MIXED.
 
-### Built in: pi
+### Built in: pi, omp and opencode
 
-Two agents come built in, for [pi](https://github.com/earendil-works/pi). Name one in a pack (`agent = "pi"`) or in `[defaults]`; pi must be on your PATH. An `[agents.pi]` or `[agents.pi-scouts]` of your own replaces the built-in one.
+Agents come built in for [pi](https://github.com/earendil-works/pi), [omp](https://github.com/can1357/oh-my-pi) (oh-my-pi) and [opencode](https://opencode.ai). Name one in a pack (`agent = "omp-bare"`) or in `[defaults]`; the program must be on your PATH. An `[agents.<name>]` of your own replaces the built-in one.
 
 | Agent | What it runs |
 |---|---|
-| `pi` | bare pi on the model tuieval serves |
+| `pi-bare` (or `pi`, its name since 0.3.0) | bare pi on the model tuieval serves |
 | `pi-scouts` | the same, plus pi's subagent tool and a read-only `scout` agent on the same model |
+| `omp-bare` | omp in print mode: every model role (default, smol, slow, plan) is the served model; no extensions, skills, rules, context files, LSP or web search; its subagent tool (`task`) stays |
+| `opencode-bare` | `opencode run` with a private server: `model` and `small_model` are the served model; the web, media and question tools are off; its subagent tool stays |
+| `pi-yours`, `omp-yours`, `opencode-yours` | the same harness with **your own config**: extensions, packages, skills, context files and settings, with the served model as the only model |
+
+- **Bare and yours:** every harness comes in two forms. `<name>-bare` is the harness alone; `<name>-yours` is the harness with your own config.
+- **Comparing harnesses:** the bare agents make the comparison fair: each sees only the served model, with none of your setup, and each harness's own tools stay on except web access (the tasks are offline, and pi has none). The `-yours` agents measure the harness as you actually use it. Packs whose `tasks/` link to one pack's tasks, each naming another agent, run the same tasks in every harness.
+- **Your config, read-only:** a `-yours` agent builds a scratch config folder from yours (`~/.pi/agent`, `~/.omp/agent`, `~/.config/opencode`). Small files are copied, and folders such as installed packages are linked. Sessions, databases, backups and opencode's `service.json` are never brought in. The model settings are replaced. The sandbox lets the harness read your config but write only the scratch folder, so a run can't change your setup.
+- **Parse errors:** every built-in adapter counts `parse_errors`: tool calls the harness couldn't use because of their format, such as invalid arguments or an unknown tool, and turns where the model wrote a tool call as text. Those are integration problems between a model's chat template and a harness, so they're kept apart from `tool_errors`.
+- **Tokens:** pi and omp report tokens per response; subagent tokens are added for `pi-scouts` and omp's `task` tool. opencode's run stream doesn't report its subagents' tokens, so `subagent_calls` counts the calls and the totals leave their tokens out.
+- **Turn limits:** pi and omp stop at the task's `max_turns`. opencode has no limit of its own, so its adapter counts responses and stops it.
 
 ```toml
 # what they are (builtin.toml); {tuieval_python} is the Python tuieval runs with
@@ -94,8 +113,8 @@ cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi"]
 cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi", "--scouts"]
 ```
 
-- **Bare:** pi gets a scratch config folder with one provider, the model tuieval serves, using its context size and sampling. It runs with no extensions, skills, context files, prompt templates, themes, MCP or saved session, so your own pi setup never changes a result. The model's `reasoning_effort` becomes pi's thinking level.
-- **Sandboxed on macOS:** pi and everything it runs can't read your home folder or the temp folders, apart from the task's work folder, the adapter's scratch folder and the pack's Python. They can write only the work folder and the scratch folder. So the model can't look up hidden tests or reference fixes, or leave notes for the next model. `TUIEVAL_NO_SANDBOX=1` turns this off, and the run line then says `sandbox OFF`. Other systems have no sandbox.
+- **Bare pi:** pi gets a scratch config folder with one provider, the model tuieval serves, using its context size and sampling. It runs with no extensions, skills, context files, prompt templates, themes, MCP or saved session, so your own pi setup never changes a result. The model's `reasoning_effort` becomes pi's thinking level.
+- **Sandboxed on macOS (every built-in agent):** the harness and everything it runs can't read your home folder (apart from the harness's own install when it lives there, such as omp in `~/.bun`) or the temp folders, apart from the task's work folder, the adapter's scratch folder and the pack's Python. They can write only the work folder and the scratch folder. So the model can't look up hidden tests or reference fixes, or leave notes for the next model. `TUIEVAL_NO_SANDBOX=1` turns this off, and the run line then says `sandbox OFF`. Other systems have no sandbox.
 - **Scouts:** `pi-scouts` adds pi's example subagent extension, found next to the pi on your PATH, and one agent, `scout`, with read-only tools (`read`, `grep`, `find`, `ls`) on the same model at thinking `low`.
   - The lead gets one line saying the tool exists; the task text is unchanged, and whether to delegate is the lead's own choice.
   - Scouts run inside the same sandbox.
@@ -161,10 +180,11 @@ Agent tasks appear wherever other answers do: Per question, Failures, the scorec
   - its final message and its changes as a diff;
   - the full transcript, with the test output;
   - under **What's checked**, the visible and hidden tests.
+- **Criteria and kept work:** a result row has `agent.criteria` (passed/total per hidden test file) and, for packs with `keep_work`, `agent.work_saved`.
 - **`tuieval compare`:** adds an **Agent tasks** table per model and pack. It shows tasks passed, median minutes and turns, output tokens, tool errors, how often the tests were run, limits hit, tests edited, and the agent version. When an agent reports subagent stats, a **subagent tasks** column shows how many tasks it handed out, in how many calls.
 
 `tuieval regrade` leaves agent results alone: they're graded when they run, so retest the pack instead.
 
 ## Safety
 
-⚠️ The agent runs commands as you, with your permissions. It works in a scratch folder, but apart from the built-in pi agents' macOS sandbox, nothing stops it from reaching outside that folder. Run agent packs in a container or VM with no credentials in the environment. The hidden tests and reference fixes live in your pack folder, so an agent that searched your disk could find them. The transcript would show it.
+⚠️ The agent runs commands as you, with your permissions. It works in a scratch folder, but apart from the built-in agents' macOS sandbox, nothing stops it from reaching outside that folder. Run agent packs in a container or VM with no credentials in the environment. The hidden tests and reference fixes live in your pack folder, so an agent that searched your disk could find them. The transcript would show it.

@@ -1,7 +1,7 @@
 """The built-in adapter for pi (https://github.com/earendil-works/pi), for agent packs: runs bare pi on the
 model tuieval serves.
 
-    [agents.pi]          cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi"]              (built in)
+    [agents.pi]          cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi"]              (built in; also pi-bare)
     [agents.pi-scouts]   cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi", "--scouts"]  (built in)
 
 pi gets a scratch config folder with one provider, "tuieval", pointing at TUIEVAL_BASE_URL (context size and
@@ -27,16 +27,16 @@ Standard library only: it runs with tuieval's own Python, whatever the pack's Py
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
-import tempfile
+
+from .common import (SAMPLING_KEYS, SERVER_ERRORS, Harness, end, has_tool_markup, is_parse_error,  # noqa: F401
+                     link_config, new_stats, python_dirs, runs_tests, sandbox_profile, save, short)
 
 PI_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
-SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty")
-# provider errors that are the server's fault, not the model's (tuieval asks the task again)
-SERVER_ERRORS = ("ECONNREFUSED", "ECONNRESET", "socket hang up", "fetch failed", "502", "503",
-                 "Internal Server Error", "Service Unavailable", "Bad Gateway")
+PI_HOME = os.path.expanduser("~/.pi/agent")
+# --yours: your pi config is linked into the scratch config, minus what is never shared
+YOURS_SKIP = (r"sessions", r"backup-.*", r".*\.bak.*", r"web-search-cache")
 SUBAGENT_STATS = ("subagent_calls", "subagent_tasks", "subagent_failed", "subagent_turns", "subagent_input_tokens",
                   "subagent_output_tokens")
 
@@ -116,8 +116,10 @@ def subagent_extension():
     return None
 
 
-def config(dest, sampling, model_id, scouts=False):
-    """A pi config folder with one provider, "tuieval", serving model_id (and, for scouts, the scout agent)."""
+def config(dest, sampling, model_id, scouts=False, yours=False):
+    """A pi config folder with one provider, "tuieval", serving model_id (and, for scouts, the scout agent).
+    yours: your ~/.pi/agent linked in (extensions, packages, skills, AGENTS.md, settings), with this provider
+    as the only one and the default model."""
     ctx = int(os.environ.get("TUIEVAL_CONTEXT") or 32768)
     params = {k: sampling[k] for k in SAMPLING_KEYS if k in sampling}
     if "enable_thinking" in sampling:
@@ -130,11 +132,20 @@ def config(dest, sampling, model_id, scouts=False):
                         **({} if sampling.get("reasoning_effort") else {"supportsReasoningEffort": False})}}
     providers = {"tuieval": {"baseUrl": os.environ["TUIEVAL_BASE_URL"], "api": "openai-completions",
                              "apiKey": os.environ.get("TUIEVAL_API_KEY") or "none", "models": [model]}}
+    settings = {"quietStartup": True}
+    if yours:
+        link_config(PI_HOME, dest, YOURS_SKIP, {"models.json", "settings.json", "models-store.json"})
+        try:
+            settings = dict(json.load(open(os.path.join(PI_HOME, "settings.json"))), quietStartup=True)
+        except (OSError, ValueError):
+            pass
+        settings.update(defaultProvider="tuieval", defaultModel=model_id)
+        settings.pop("defaultThinkingLevel", None)     # the model's sampling decides, as in bare runs
     os.makedirs(dest, mode=0o700, exist_ok=True)
     with open(os.path.join(dest, "models.json"), "w") as f:
         json.dump({"providers": providers}, f, indent=1)
     with open(os.path.join(dest, "settings.json"), "w") as f:
-        json.dump({"quietStartup": True}, f)
+        json.dump(settings, f)
     if scouts:
         os.makedirs(os.path.join(dest, "agents"), exist_ok=True)
         with open(os.path.join(dest, "agents", "scout.md"), "w") as f:
@@ -143,62 +154,11 @@ def config(dest, sampling, model_id, scouts=False):
                     + SCOUT_PROMPT)
 
 
-def sandbox_profile(work, scratch, python_dirs):
-    """A macOS sandbox (sandbox-exec) profile for pi and everything it runs, so a model can't look up answers
-    or leave notes for the next model:
-      reads   nothing in your home folder, the temp folders or /Volumes, except the task's work folder, the
-              adapter's own scratch folder (pi config, HOME, TMPDIR) and the pack's Python
-      writes  only the work folder, the scratch folder and /dev
-      escapes no Apple Events (Office, Terminal, System Events…), no LaunchServices (`open -a …`), no
-              launchctl/at/crontab, no ssh to this Mac: each would run code outside the sandbox
-    Everything else (the pi install, system libraries, the network to the model server) is allowed."""
-    q = lambda p: json.dumps(os.path.realpath(p))   # SBPL strings use the same escapes as JSON
-    home = os.path.realpath(os.path.expanduser("~"))
-    hidden = [home, "/private/tmp", "/private/var/tmp", "/private/var/folders"]
-    hidden += [p for p in ("/Volumes",) if os.path.isdir(p)]
-    ok_rw = [work, scratch]
-    rules = ["(version 1)", "(allow default)",
-             "(deny file-read* " + " ".join(f"(subpath {q(p)})" for p in hidden) + ")",
-             "(allow file-read* " + " ".join(f"(subpath {q(p)})" for p in ok_rw + python_dirs) + ")",
-             "(allow file-read-metadata)",     # stat() on parent folders, which path lookups need; no contents
-             "(deny file-write* (require-not (require-any "
-             + " ".join(f"(subpath {q(p)})" for p in ok_rw) + ' (subpath "/dev"))))',
-             "(deny appleevent-send)",
-             '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd")'
-             ' (global-name "com.apple.coreservices.quarantine-resolver"))',
-             '(deny process-exec (literal "/bin/launchctl") (literal "/usr/bin/at") (literal "/usr/bin/crontab")'
-             ' (literal "/usr/bin/open") (literal "/usr/bin/ssh") (literal "/usr/bin/osascript")'
-             ' (literal "/usr/bin/shortcuts") (literal "/usr/bin/automator"))',
-             '(deny network-outbound (remote tcp "localhost:22"))']
-    return "\n".join(rules)
-
-
-def python_dirs():
-    """Folders the pack's Python needs to read: its venv (first on PATH, put there by tuieval) and the base
-    install the venv points at."""
-    dirs = []
-    first = (os.environ.get("PATH") or "").split(os.pathsep)[0]
-    venv = os.path.dirname(first)
-    cfg = os.path.join(venv, "pyvenv.cfg")
-    if os.path.isfile(cfg):
-        dirs.append(venv)
-        for line in open(cfg):
-            k, _, v = line.partition("=")
-            if k.strip() == "home" and v.strip():
-                dirs.append(os.path.dirname(os.path.realpath(v.strip())))   # …/bin -> the install
-    return dirs
-
-
 def thinking(sampling):
     if sampling.get("enable_thinking") is False:
         return "off"
     effort = sampling.get("reasoning_effort")
     return effort if effort in PI_LEVELS else None
-
-
-def short(v, n=140):
-    v = " ".join(str(v).split())
-    return v if len(v) <= n else v[:n - 1] + "…"
 
 
 def add_subagents(stats, ev):
@@ -223,10 +183,13 @@ def add_subagents(stats, ev):
     return f"  subagents: {len(rs)} task(s), {turns} turns, {out} output tokens" + (" [error]" if ev.get("isError") else "")
 
 
-def build_command(model_id, sampling, prompt, scouts, extension):
-    cmd = ["pi", "--mode", "json", "--no-session", "--no-extensions", "--no-skills", "--no-context-files",
-           "--no-prompt-templates", "--no-themes", "--no-mcp", "--no-approve", "--offline",
-           "--model", "tuieval/" + model_id]
+def build_command(model_id, sampling, prompt, scouts, extension, yours=False):
+    if yours:     # your extensions, skills, context files, prompt templates and MCP stay on
+        cmd = ["pi", "--mode", "json", "--no-session", "--no-approve", "--model", "tuieval/" + model_id]
+    else:
+        cmd = ["pi", "--mode", "json", "--no-session", "--no-extensions", "--no-skills", "--no-context-files",
+               "--no-prompt-templates", "--no-themes", "--no-mcp", "--no-approve", "--offline",
+               "--model", "tuieval/" + model_id]
     if scouts:
         cmd += ["-e", extension, "--append-system-prompt", SCOUT_HINT]
     level = thinking(sampling)
@@ -237,60 +200,40 @@ def build_command(model_id, sampling, prompt, scouts, extension):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    scouts = "--scouts" in argv
+    scouts, yours = "--scouts" in argv, "--yours" in argv
     sampling = json.loads(os.environ.get("TUIEVAL_SAMPLING") or "{}")
     max_turns = int(os.environ.get("TUIEVAL_MAX_TURNS") or 40)
     prompt = open(os.environ["TUIEVAL_PROMPT_FILE"]).read()
     model_id = os.environ["TUIEVAL_MODEL_ID"]
-    stats = {"agent": pi_version() + (" + scouts" if scouts else ""), "turns": 0, "input_tokens": 0,
-             "output_tokens": 0, "tool_calls": 0, "tool_errors": 0, "ran_tests": False, "stop": "", "final_message": ""}
+    stats = new_stats(pi_version() + (" + scouts" if scouts else "") + (" + your config" if yours else ""))
     extension = None
+    if scouts and yours:
+        say_stop(stats, "--scouts and --yours can't be combined (scouts write into the config folder)")
+        return 1
     if scouts:
         stats.update(dict.fromkeys(SUBAGENT_STATS, 0))
         extension = subagent_extension()
         if not extension:
-            print("pi's examples/extensions/subagent/index.ts wasn't found next to the pi on PATH", flush=True)
-            stats.update(stop="error", final_message="no subagent extension")
-            save(stats)
+            say_stop(stats, "no subagent extension",
+                     "pi's examples/extensions/subagent/index.ts wasn't found next to the pi on PATH")
             return 1
-    tmp = tempfile.mkdtemp(prefix="pi-adapter-")
-    cfg_dir = os.path.join(tmp, "pi-config")
-    config(cfg_dir, sampling, model_id, scouts)
-    cmd, level = build_command(model_id, sampling, prompt, scouts, extension)
-    env = dict(os.environ, PI_CODING_AGENT_DIR=cfg_dir, PI_OFFLINE="1", PI_TELEMETRY="0")
-    shown = " ".join(cmd[:-1])
-    sandbox = os.environ.get("TUIEVAL_NO_SANDBOX") != "1" and shutil.which("sandbox-exec")
-    if sandbox:
-        fake_home, fake_tmp = os.path.join(tmp, "home"), os.path.join(tmp, "tmp")
-        os.makedirs(fake_home)
-        os.makedirs(fake_tmp)
-        env.update(HOME=fake_home, TMPDIR=fake_tmp + "/", ZDOTDIR=fake_home)
-        pi = shutil.which("pi") or "pi"
-        cmd = ["sandbox-exec", "-p", sandbox_profile(os.getcwd(), tmp, python_dirs()), pi] + cmd[1:]
-    print(f"$ {shown} <task>   (thinking {level or 'default'}, max {max_turns} turns, "
-          f"sandbox {'on' if sandbox else 'OFF'})", flush=True)
+    cmd, level = build_command(model_id, sampling, prompt, scouts, extension, yours)
+    h = Harness("pi", cmd, os.environ, stats, read_only=[PI_HOME] if yours else [], always_isolate=False)
+    cfg_dir = h.path("pi-config")
+    config(cfg_dir, sampling, model_id, scouts, yours)
+    h.env.update(PI_CODING_AGENT_DIR=cfg_dir, PI_TELEMETRY="0", **({} if yours else {"PI_OFFLINE": "1"}))
+    print(f"$ {' '.join(cmd[:-1])} <task>   (thinking {level or 'default'}, max {max_turns} turns, "
+          f"sandbox {'on' if h.sandbox else 'OFF'}{', your config' if yours else ''})", flush=True)
     try:
-        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, start_new_session=True)
+        h.start()
     except OSError as e:
-        shutil.rmtree(tmp, ignore_errors=True)
+        h.finish()
         stats.update(stop="error", final_message=f"can't start pi: {e}")
         save(stats)
         return 1
-
-    def stop_pi(*_):
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    signal.signal(signal.SIGTERM, lambda *a: (stop_pi(), save(stats), sys.exit(1)))
     error = ""
     try:
-        for raw in iter(proc.stdout.readline, b""):
-            try:
-                ev = json.loads(raw)
-            except ValueError:
-                continue
+        for ev in h.events():
             kind = ev.get("type")
             if kind == "message_end" and ev.get("message", {}).get("role") == "assistant":
                 m = ev["message"]
@@ -299,8 +242,11 @@ def main(argv=None):
                 stats["output_tokens"] += u.get("output") or 0
                 stats["input_tokens"] += (u.get("input") or 0) + (u.get("cacheRead") or 0)
                 text = "".join(c.get("text", "") for c in m.get("content", []) if c.get("type") == "text").strip()
+                calls = any(c.get("type") == "toolCall" for c in m.get("content", []))
                 if text:
                     stats["final_message"] = text
+                if not calls and has_tool_markup(text):
+                    stats["parse_errors"] += 1
                 if m.get("errorMessage"):
                     error = str(m["errorMessage"])
                 print(f"turn {stats['turns']}: {u.get('output') or 0} tokens, {m.get('stopReason')}"
@@ -310,11 +256,17 @@ def main(argv=None):
                     stats["stop"] = "turn limit"
                     print(f"turn limit ({max_turns}) reached", flush=True)
                     break
+            elif kind == "auto_retry_start":     # the harness retries a failed response on its own
+                stats["retries"] = stats.get("retries", 0) + 1
+                msg = str(ev.get("errorMessage") or "")
+                if is_parse_error(msg):
+                    stats["parse_errors"] += 1
+                print(f"  ! retry {ev.get('attempt', '')}: {short(msg)}", flush=True)
             elif kind == "tool_execution_start":
                 stats["tool_calls"] += 1
                 args = ev.get("args") or {}
                 what = args.get("command") or args.get("path") or json.dumps(args)
-                if "pytest" in json.dumps(args) or "unittest" in json.dumps(args):
+                if runs_tests(args):
                     stats["ran_tests"] = True
                 print(f"  {ev.get('toolName')}: {short(what)}", flush=True)
             elif kind == "tool_execution_end" and ev.get("toolName") == "subagent" and scouts:
@@ -323,29 +275,22 @@ def main(argv=None):
                 if ev.get("toolName") != "bash":    # a failed edit or a bad call, not a failing command
                     stats["tool_errors"] += 1
                     out = " ".join(c.get("text", "") for c in (ev.get("result") or {}).get("content", []))
+                    if is_parse_error(out):
+                        stats["parse_errors"] += 1
                     print(f"  ! {ev.get('toolName')} failed: {short(out)}", flush=True)
             elif kind == "agent_settled":
                 stats["stop"] = stats["stop"] or ("error" if ev.get("aborted") or error else "done")
                 break
     finally:
-        stop_pi()
-        proc.wait()
-        err = proc.stderr.read().decode("utf-8", "replace").strip()
-        if err:
-            print("pi stderr: " + short(err, 600), flush=True)
-        shutil.rmtree(tmp, ignore_errors=True)
-    if not stats["stop"]:
-        stats["stop"] = "error"
-        error = error or f"pi exited ({proc.returncode})"
-    if error and any(s in error for s in SERVER_ERRORS):
-        stats["server_error"] = error     # the server failed, not the model: tuieval asks the task again
-    save(stats)
+        code = h.finish()
+    end(stats, error, code, "pi")
     return 0
 
 
-def save(stats):
-    with open(os.environ["TUIEVAL_STATS_FILE"], "w") as f:
-        json.dump(stats, f)
+def say_stop(stats, final, line=None):
+    print(line or final, flush=True)
+    stats.update(stop="error", final_message=final)
+    save(stats)
 
 
 if __name__ == "__main__":
