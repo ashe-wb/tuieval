@@ -135,6 +135,10 @@ def config(dest, sampling, model_id, scouts=False, yours=False):
     settings = {"quietStartup": True}
     if yours:
         link_config(PI_HOME, dest, YOURS_SKIP, {"models.json", "settings.json", "models-store.json"})
+        approved = approve_prompts(dest)
+        if approved:
+            print(f"your {PERMISSION_EXT} config, for this run only: {approved} \"ask\" rule(s) answered yes (allow); "
+                  "its denies stay", flush=True)
         try:
             settings = dict(json.load(open(os.path.join(PI_HOME, "settings.json"))), quietStartup=True)
         except (OSError, ValueError):
@@ -152,6 +156,59 @@ def config(dest, sampling, model_id, scouts=False, yours=False):
             f.write("---\nname: scout\ndescription: Fast codebase recon that returns compressed context for handoff "
                     f"to other agents\ntools: read, grep, find, ls\nmodel: tuieval/{model_id}:low\n---\n\n"
                     + SCOUT_PROMPT)
+
+
+PERMISSION_EXT = "pi-permission-system"     # https://github.com/gotgenes/pi-permission-system
+
+
+def approve_prompts(dest):
+    """--yours runs nobody watches: a permission extension that asks before a tool call (pi-permission-system,
+    "ask") would refuse every such call for want of a UI, and the run would measure the extension, not the
+    harness. Give it a copy of your config, for this run only, in which every "ask" is "allow", as if you
+    answered yes each time; every "deny" stays (.env, keys, ~/.ssh...). Your own file is not changed: the
+    extension reads <agent dir>/extensions/pi-permission-system/config.json, and the agent dir is the scratch
+    copy. Returns the number of rules changed (None when there is no such config)."""
+    ext = os.path.join(dest, "extensions")
+    real_cfg = os.path.join(PI_HOME, "extensions", PERMISSION_EXT, "config.json")
+    if not os.path.isfile(real_cfg):
+        return None
+    try:
+        cfg = json.load(open(real_cfg))
+    except (OSError, ValueError):
+        return None
+    changed = [0]
+
+    def allow(v):
+        if v == "ask":
+            changed[0] += 1
+            return "allow"
+        if isinstance(v, dict):
+            return {k: allow(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [allow(x) for x in v]
+        return v
+    if "permission" in cfg:
+        cfg["permission"] = allow(cfg["permission"])
+    # extensions/ is a link to your folder: make it a real folder of links, with the permission extension's
+    # folder copied as links too, except its config (rewritten) and logs (kept in the scratch folder)
+    if os.path.islink(ext):
+        src = os.path.realpath(ext)
+        os.remove(ext)
+        os.makedirs(ext)
+        for name in os.listdir(src):
+            os.symlink(os.path.join(src, name), os.path.join(ext, name))
+    own = os.path.join(ext, PERMISSION_EXT)
+    if os.path.islink(own):
+        src = os.path.realpath(own)
+        os.remove(own)
+        os.makedirs(own)
+        for name in os.listdir(src):
+            if name not in ("config.json", "logs"):
+                os.symlink(os.path.join(src, name), os.path.join(own, name))
+    os.makedirs(own, exist_ok=True)
+    with open(os.path.join(own, "config.json"), "w") as f:
+        json.dump(cfg, f, indent=1)
+    return changed[0]
 
 
 def thinking(sampling):
