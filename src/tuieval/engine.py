@@ -916,7 +916,15 @@ class Engine:
             pass
 
     def model(self, label):
-        return next(m for m in self.cfg["models"] if m["label"] == label)
+        for m in self.cfg["models"]:
+            if m["label"] == label:
+                return m
+        # a KeyError, not next()'s StopIteration: raised inside a generator, that becomes a bare
+        # "RuntimeError: generator raised StopIteration" that names nothing
+        raise KeyError(f"no model {label!r} in {self.models_path} (removed or renamed?)")
+
+    def has_model(self, label):
+        return any(m["label"] == label for m in self.cfg["models"])
 
     # ---- models named at run time: <server>:<model id> for a server with any_model = true
     def resolve(self, spec):
@@ -1513,7 +1521,8 @@ class Engine:
     def models_at_once(self, labels, parallel=None, parallel_hosted=None):
         """How many of these models run at the same time: local ones up to parallel (parallel_models),
         hosted ones beside them up to parallel_hosted."""
-        labels = set(labels)
+        # a label models.toml no longer has (removed or renamed while a window still lists it) runs nothing
+        labels = {l for l in labels if self.has_model(l)}
         hosted = sum(self.hosted(self.model(l)) for l in labels)
         return (min(parallel or self.parallel_models(), len(labels) - hosted)
                 + min(parallel_hosted or self.parallel_hosted(), hosted))
