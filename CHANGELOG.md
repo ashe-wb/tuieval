@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Built-in agents for [omp](https://github.com/can1357/oh-my-pi) (`agent = "omp-bare"`) and [opencode](https://opencode.ai) (`agent = "opencode-bare"`), beside pi (now also `pi-bare`; `pi` keeps working): each runs on the served model only (every model role pinned to it), sandboxed on macOS, with no user setup and no web tools, so harnesses can be compared on the same tasks. `pi-yours`, `omp-yours` and `opencode-yours` run the same harness with your own config, read-only (sessions and databases are never brought in). The adapters share `tuieval/adapters/common.py`.
+- Agents report `parse_errors`: tool calls the harness couldn't read (invalid arguments, unknown tools, calls written as text), kept apart from `tool_errors` as a model/harness integration problem.
+- Agent tasks: each hidden test file is a criterion, and results record passed/total per criterion (`agent.criteria`) for partial credit by aspect. `keep_work = true` in pack.toml keeps each run's finished work folder in `artifacts/` for review.
 - `tuieval agree <a> <b>`: a teacher-forced comparison of two model entries that serve the same weights (llama.cpp against Splash, two KV types, two builds). Each server in turn walks fixed texts one token at a time (raw token ids, greedy), and the two are compared on top-1 agreement (works with any server, Splash included) and, when both give log-probabilities, KL divergence and perplexity. One server at a time, after a memory check, under the machine lock. In the TUI: tick two models and press **g** (with none ticked, **g** lists the saved comparisons). See docs/models.md.
 
 ## 0.4.1
