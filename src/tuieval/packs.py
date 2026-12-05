@@ -66,6 +66,7 @@ class Pack:
     agent: str = ""        # agent packs: the [agents.<name>] that runs them ("" = [defaults] agent)
     python: str = ""       # agent packs: the Python the tasks and their tests run with ("" = tuieval's)
     min_context: int = 0   # context the pack needs, when its prompts don't show it (agent packs)
+    keep_work: bool = False   # agent packs: keep each run's finished work folder in artifacts/ (pack.toml keep_work)
     use_case: str = ""     # what its verdict counts toward (pack.toml use_case; "" = its group). The group is
                            # the section it's listed under: a section can hold several use cases.
 
@@ -251,7 +252,8 @@ def _load_agent_pack(name, path, meta, meta_path):
                 tests=tests, fingerprint=_task_fingerprint(tests), gate=gate, screen=int(meta.get("screen", 10)),
                 certify_repeat=int(meta.get("certify", {}).get("repeat", 0)),
                 stop_early=bool(meta.get("stop_early", False)), kind="agent", agent=str(meta.get("agent", "")),
-                python=str(meta.get("python", "")), min_context=min_context)
+                python=str(meta.get("python", "")), min_context=min_context,
+                keep_work=bool(meta.get("keep_work", False)))
 
 
 def load_pack(path):
