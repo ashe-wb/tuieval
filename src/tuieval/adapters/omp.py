@@ -1,7 +1,7 @@
 """The built-in adapter for omp (oh-my-pi, https://github.com/can1357/oh-my-pi), for agent packs: runs omp in
 print mode on the model tuieval serves.
 
-    [agents.omp]         cmd = ["{tuieval_python}", "-m", "tuieval.adapters.omp"]              (built in)
+    [agents.omp-bare]    cmd = ["{tuieval_python}", "-m", "tuieval.adapters.omp"]              (built in)
     [agents.omp-yours]   cmd = ["{tuieval_python}", "-m", "tuieval.adapters.omp", "--yours"]   (built in)
 
 Bare (the default): omp gets a scratch agent folder (PI_CODING_AGENT_DIR) holding one provider, "tuieval", at

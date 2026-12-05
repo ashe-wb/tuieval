@@ -86,11 +86,18 @@ api_key_env = "OPENROUTER_API_KEY"
 thinking_param = "reasoning"     # [sampling] enable_thinking -> OpenRouter's reasoning.enabled
 headers = { "X-Title" = "tuieval" }
 
-# pi (https://github.com/earendil-works/pi) for agent packs, through the built-in adapter (tuieval/adapters/pi.py):
-# bare pi on the served model, sandboxed on macOS. pi-scouts adds pi's subagent extension and a read-only "scout"
-# agent on the same model, which the lead may send in parallel. pi must be on PATH. {tuieval_python} is the
-# Python tuieval runs with. Use one in a pack with  agent = "pi"  (pack.toml) or  [defaults] agent = "pi".
+# Coding-agent harnesses, each in two forms: <name>-bare (the harness alone: none of your config, the served model
+# only) and <name>-yours (the harness with your own config, read-only, the served model only). {tuieval_python} is
+# the Python tuieval runs with. Use one in a pack with  agent = "omp-bare"  (pack.toml) or in [defaults].
+#
+# pi (https://github.com/earendil-works/pi) through tuieval/adapters/pi.py: bare pi on the served model, sandboxed
+# on macOS. "pi" is the name it has had since 0.3.0; "pi-bare" is the same agent under the name the others use.
+# pi-scouts adds pi's subagent extension and a read-only "scout" agent on the same model, which the lead may send
+# in parallel. pi must be on PATH.
 [agents.pi]
+cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi"]
+
+[agents.pi-bare]
 cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi"]
 
 [agents.pi-scouts]
@@ -102,17 +109,18 @@ cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi", "--scouts"]
 [agents.pi-yours]
 cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi", "--yours"]
 
-# omp (oh-my-pi) through tuieval/adapters/omp.py: print mode, every model role pinned to the served model, no
+# omp (oh-my-pi) through tuieval/adapters/omp.py: print mode, every model role pinned to the served model; bare: no
 # extensions, skills, rules, context files, LSP or web search; its subagent tool (task) stays. omp must be on PATH.
-[agents.omp]
+[agents.omp-bare]
 cmd = ["{tuieval_python}", "-m", "tuieval.adapters.omp"]
 
 [agents.omp-yours]
 cmd = ["{tuieval_python}", "-m", "tuieval.adapters.omp", "--yours"]
 
 # opencode through tuieval/adapters/opencode.py: `opencode run` with a private server, the served model for both
-# model and small_model, and the web, media and question tools off. opencode must be on PATH.
-[agents.opencode]
+# model and small_model; bare: none of your config, and the web, media and question tools off. opencode must be
+# on PATH.
+[agents.opencode-bare]
 cmd = ["{tuieval_python}", "-m", "tuieval.adapters.opencode"]
 
 [agents.opencode-yours]

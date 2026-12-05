@@ -1,7 +1,7 @@
 """The built-in adapter for pi (https://github.com/earendil-works/pi), for agent packs: runs bare pi on the
 model tuieval serves.
 
-    [agents.pi]          cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi"]              (built in)
+    [agents.pi]          cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi"]              (built in; also pi-bare)
     [agents.pi-scouts]   cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi", "--scouts"]  (built in)
 
 pi gets a scratch config folder with one provider, "tuieval", pointing at TUIEVAL_BASE_URL (context size and
