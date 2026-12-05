@@ -1,7 +1,7 @@
 """The built-in adapter for opencode (https://opencode.ai), for agent packs: runs `opencode run` on the model
 tuieval serves.
 
-    [agents.opencode]         cmd = ["{tuieval_python}", "-m", "tuieval.adapters.opencode"]              (built in)
+    [agents.opencode-bare]    cmd = ["{tuieval_python}", "-m", "tuieval.adapters.opencode"]              (built in)
     [agents.opencode-yours]   cmd = ["{tuieval_python}", "-m", "tuieval.adapters.opencode", "--yours"]   (built in)
 
 Bare (the default): opencode runs with a private server (--standalone, never your background service), scratch

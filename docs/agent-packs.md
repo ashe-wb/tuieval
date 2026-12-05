@@ -87,16 +87,17 @@ The agent's name and command are part of an agent pack's settings, so changing t
 
 ### Built in: pi, omp and opencode
 
-Agents come built in for [pi](https://github.com/earendil-works/pi), [omp](https://github.com/can1357/oh-my-pi) (oh-my-pi) and [opencode](https://opencode.ai). Name one in a pack (`agent = "omp"`) or in `[defaults]`; the program must be on your PATH. An `[agents.<name>]` of your own replaces the built-in one.
+Agents come built in for [pi](https://github.com/earendil-works/pi), [omp](https://github.com/can1357/oh-my-pi) (oh-my-pi) and [opencode](https://opencode.ai). Name one in a pack (`agent = "omp-bare"`) or in `[defaults]`; the program must be on your PATH. An `[agents.<name>]` of your own replaces the built-in one.
 
 | Agent | What it runs |
 |---|---|
-| `pi` | bare pi on the model tuieval serves |
+| `pi-bare` (or `pi`, its name since 0.3.0) | bare pi on the model tuieval serves |
 | `pi-scouts` | the same, plus pi's subagent tool and a read-only `scout` agent on the same model |
-| `omp` | omp in print mode: every model role (default, smol, slow, plan) is the served model; no extensions, skills, rules, context files, LSP or web search; its subagent tool (`task`) stays |
-| `opencode` | `opencode run` with a private server: `model` and `small_model` are the served model; the web, media and question tools are off; its subagent tool stays |
+| `omp-bare` | omp in print mode: every model role (default, smol, slow, plan) is the served model; no extensions, skills, rules, context files, LSP or web search; its subagent tool (`task`) stays |
+| `opencode-bare` | `opencode run` with a private server: `model` and `small_model` are the served model; the web, media and question tools are off; its subagent tool stays |
 | `pi-yours`, `omp-yours`, `opencode-yours` | the same harness with **your own config**: extensions, packages, skills, context files and settings, with the served model as the only model |
 
+- **Bare and yours:** every harness comes in two forms. `<name>-bare` is the harness alone; `<name>-yours` is the harness with your own config.
 - **Comparing harnesses:** the bare agents make the comparison fair: each sees only the served model, with none of your setup, and each harness's own tools stay on except web access (the tasks are offline, and pi has none). The `-yours` agents measure the harness as you actually use it. Packs whose `tasks/` link to one pack's tasks, each naming another agent, run the same tasks in every harness.
 - **Your config, read-only:** a `-yours` agent builds a scratch config folder from yours (`~/.pi/agent`, `~/.omp/agent`, `~/.config/opencode`). Small files are copied, and folders such as installed packages are linked. Sessions, databases, backups and opencode's `service.json` are never brought in. The model settings are replaced. The sandbox lets the harness read your config but write only the scratch folder, so a run can't change your setup.
 - **Parse errors:** every built-in adapter counts `parse_errors`: tool calls the harness couldn't use because of their format, such as invalid arguments or an unknown tool, and turns where the model wrote a tool call as text. Those are integration problems between a model's chat template and a harness, so they're kept apart from `tool_errors`.

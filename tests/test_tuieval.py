@@ -4540,7 +4540,10 @@ class HarnessAdapters(unittest.TestCase):
         import tomllib
         from tuieval import engine
         names = set(tomllib.loads(read(os.path.join(os.path.dirname(engine.__file__), "builtin.toml")))["agents"])
-        self.assertTrue({"pi", "pi-yours", "omp", "omp-yours", "opencode", "opencode-yours"} <= names)
+        self.assertTrue({"pi", "pi-bare", "pi-yours", "omp-bare", "omp-yours", "opencode-bare", "opencode-yours"} <= names)
+        self.assertFalse({"omp", "opencode"} & names)          # the bare forms say so in their names
+        agents = tomllib.loads(read(os.path.join(os.path.dirname(engine.__file__), "builtin.toml")))["agents"]
+        self.assertEqual(agents["pi-bare"], agents["pi"])
 
 
 class ContextBench(unittest.TestCase):
