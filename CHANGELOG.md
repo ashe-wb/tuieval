@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `tuieval agree <a> <b>`: a teacher-forced comparison of two model entries that serve the same weights (llama.cpp against Splash, two KV types, two builds). Each server in turn walks fixed texts one token at a time (raw token ids, greedy), and the two are compared on top-1 agreement (works with any server, Splash included) and, when both give log-probabilities, KL divergence and perplexity. One server at a time, after a memory check, under the machine lock. In the TUI: tick two models and press **g** (with none ticked, **g** lists the saved comparisons). See docs/models.md.
+
 ## 0.4.1
 
 - Overview: the Ready / Undecided / Blocked cards show plain bold counts ("6 models") instead of large digits that some terminal fonts drew as hairlines; click a card to see those models in Readiness.
