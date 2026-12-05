@@ -31,6 +31,7 @@ Advanced
   tuieval tune MODEL          find the fastest speed-only server flags for a model on this machine
   tuieval tune MODEL --ctx    measure the largest context the model can be served with on this machine
   tuieval export pi MODEL     serve a model in the pi coding agent with its tuned flags
+  tuieval agree A B           do two servers of the same weights compute the same next tokens? (teacher-forced)
   tuieval watch               a proxy that shows the reasoning of any app using your server
   tuieval help · --version
 

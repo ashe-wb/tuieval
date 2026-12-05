@@ -839,10 +839,65 @@ def cmd_export(argv):
     sys.exit(0 if ok else 1)
 
 
+def cmd_agree(argv):
+    p = argparse.ArgumentParser(prog="tuieval agree", description=(
+        "Teacher-forced comparison of two model entries that serve the same weights (agree.py): each server in "
+        "turn walks fixed texts one token at a time, and the two are compared on top-1 agreement and, when both "
+        "report log-probabilities, KL divergence and perplexity. Isolates engine numerics from templates and "
+        "sampling. One server at a time, after a memory check, under the machine lock."))
+    p.add_argument("a", help="the first model (the reference)")
+    p.add_argument("b", help="the second model")
+    p.add_argument("--texts", default=None,
+                   help="built-in texts to walk, comma-separated (default: all of code, prose, logs)")
+    p.add_argument("--text", action="append", default=[], metavar="FILE", help="also walk this file (repeatable)")
+    p.add_argument("--stride", type=int, default=1, help="walk every N-th position (default 1: every token)")
+    p.add_argument("--top-k", type=int, default=20, help="log-probabilities asked for per position (default 20)")
+    p.add_argument("--fresh", action="store_true", help="walk again even when a saved walk matches")
+    p.add_argument("--models", default=None, help="default: the workspace's models.toml")
+    a = p.parse_args(argv)
+    from . import agree
+    e = engine.Engine(TunePrinter(), models_path=a.models)
+    labels = {m["label"] for m in e.cfg["models"]}
+    bad = [x for x in (a.a, a.b) if x not in labels]
+    if bad:
+        sys.exit(f"unknown model(s) {bad}; see tuieval list")
+    if a.a == a.b:
+        sys.exit("name two different models")
+    try:
+        texts = agree.corpus([t.strip() for t in a.texts.split(",")] if a.texts else None, a.text)
+    except (ValueError, OSError) as ex:
+        sys.exit(str(ex))
+    signal.signal(signal.SIGINT, lambda *_: (say("stopping…", RED), e.cancel()))
+    try:
+        lock = e.machine_lock(f"agree: {a.a} vs {a.b}")
+        lock.__enter__()   # held until this process exits
+    except engine.Cancelled:
+        sys.exit(1)
+    result = {}
+
+    def work():
+        try:
+            result["r"] = agree.run(e, a.a, a.b, texts, a.stride, a.top_k, a.fresh,
+                                    emit=lambda **d: e.on_event("tune_progress", **d))
+        except (engine.ModelFailed, engine.Cancelled) as ex:
+            result["error"] = str(ex) or "cancelled"
+    t = threading.Thread(target=work)
+    t.start()
+    while t.is_alive():
+        t.join(0.5)
+    if "error" in result:
+        sys.exit(f"agree: {result['error']}")
+    res, path = result["r"]
+    for line in agree.report(res):
+        print(line)
+    print(f"saved {path}")
+
+
 COMMANDS = {"add": cmd_add, "list": cmd_list, "scan": cmd_scan, "regrade": cmd_regrade,
             "verdict": cmd_verdict, "report": cmd_report, "items": cmd_items, "selftest": cmd_selftest,
             "capture": cmd_capture, "history": cmd_history, "machines": cmd_machines, "tune": cmd_tune,
-            "export": cmd_export, "remove": cmd_remove, "pta": cmd_pta, "insights": cmd_insights}
+            "export": cmd_export, "remove": cmd_remove, "pta": cmd_pta, "insights": cmd_insights,
+            "agree": cmd_agree}
 
 
 def parse_tests(text, pack_names, known):

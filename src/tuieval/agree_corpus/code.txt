@@ -1,0 +1,128 @@
+"""Production readiness: turn a model's results on a pack into PASS / FAIL / INCONCLUSIVE.
+
+Gates live in each pack's pack.toml:
+
+    [gate]
+    min_accuracy = 0.95        # the 95% lower bound of the pass rate must reach this to PASS
+    max_critical_rate = 0.01   # prove critical failures are rarer than this (rule of three)
+    max_p90_s = 120            # 90th-percentile seconds per answer
+    max_truncation = 0.01      # share of answers cut off by max_tokens
+    min_consistency = 0.95     # share of variant groups where every variant passes
+
+Rules, in order:
+  FAIL          any critical failure (breaking a hard rule, inventing data, an unwanted
+                action); a budget exceeded; or even the optimistic bound of accuracy is too low.
+  INCONCLUSIVE  not a full certification run yet; accuracy could still go either way; or too few
+                critical trials to show the critical rate is below max_critical_rate.
+  PASS          everything above holds on a full certification run.
+
+A screening run can say FAIL or "promising", never PASS.
+
+These verdicts are about answer quality and travel between machines (results carry over when the
+output-affecting serving settings match). Speed is judged per machine by latency(): measured on
+that machine when it has run the pack, otherwise projected from each answer's token counts and
+the machine's tuned speeds (tuning/<machine>/<label>.toml).
+"""
+import dataclasses
+import datetime
+import json
+import math
+import os
+import statistics
+
+ORDER = {"FAIL": 0, "INCONCLUSIVE": 1, "NO DATA": 2, "PASS": 3}
+
+
+def wilson(k, n, z=1.96):
+    """95% Wilson score interval for k successes out of n."""
+    if n == 0:
+        return 0.0, 1.0
+    p = k / n
+    d = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / d
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
+def trials_needed(max_rate):
+    """Failure-free trials needed to show a rate is below max_rate at 95% confidence (rule of three)."""
+    return math.ceil(3 / max_rate)
+
+
+@dataclasses.dataclass
+class Verdict:
+    status: str                 # PASS, FAIL, INCONCLUSIVE, NO DATA
+    reasons: list
+    evidence: dict
+
+    @property
+    def summary(self):
+        return f"{self.status}: " + "; ".join(self.reasons[:3]) if self.reasons else self.status
+
+
+def consistency(records):
+    """Share of variant groups (2+ variants run) where every variant passed every repeat."""
+    groups = {}
+    for r in records:
+        if r.get("group"):
+            groups.setdefault(r["group"], set()).add(r["test"])
+    full = [g for g, tests in groups.items() if len(tests) >= 2]
+    if not full:
+        return None, 0
+    ok = sum(all(r["pass"] for r in records if r.get("group") == g) for g in full)
+    return ok / len(full), len(full)
+
+
+def fail_certain(pack, records, repeat_default=3):
+    """Why this pack's verdict is FAIL whatever the remaining answers of its certification say,
+    or None: a critical failure, or a bar out of reach even if every answer still to come passes
+    (accuracy) or none of them is cut off (truncation). What an early stop checks after each answer."""
+    crit = next((r for r in records if r.get("severity") == "critical"), None)
+    if crit:
+        return f"critical failure ({crit['test']})"
+    n = len(records)
+    total = max(n, len(pack.tests) * (pack.certify_repeat or repeat_default))
+    passed = sum(bool(r["pass"]) for r in records)
+    bar = pack.gate.get("min_accuracy", 0.8)
+    if n and wilson(passed + total - n, total)[1] < bar:
+        return (f"{n - passed} wrong of {n}: under the {100 * bar:.0f}% bar even if all "
+                f"{total - n} answers left pass")
+    cut = sum(r.get("finish") == "length" for r in records)
+    if "max_truncation" in pack.gate and cut / total > pack.gate["max_truncation"]:
+        return f"{cut} answers cut off by max_tokens: over the {100 * pack.gate['max_truncation']:g}% limit for the pack"
+    return None
+
+
+def evaluate(pack, records, repeat_default=3, speed_gate=False):
+    """Quality verdict for one model on one pack. `records` are result rows from
+    results/<label>/<pack>.json. The p90 time limit is judged per machine by latency() unless
+    speed_gate is set."""
+    gate = pack.gate
+    if not records:
+        return Verdict("NO DATA", ["not run yet"], {})
+    n = len(records)
+    passed = sum(r["pass"] for r in records)
+    lo, hi = wilson(passed, n)
+    crit = [r for r in records if r.get("severity") == "critical"]
+    crit_tests = {t["id"] for t in pack.tests if t.get("critical_trial")}
+    crit_trials = sum(r["test"] in crit_tests for r in records)
+    times = sorted(r["total_s"] for r in records if r.get("total_s") is not None)
+    p90 = statistics.quantiles(times, n=10)[-1] if len(times) > 1 else (times[0] if times else None)
+    trunc = sum(r.get("finish") == "length" for r in records) / n
+    cons, groups = consistency(records)
+    want_repeat = pack.certify_repeat or repeat_default
+    run_tests = {r["test"] for r in records}
+    repeats = min(sum(r["test"] == t for r in records) for t in run_tests) if run_tests else 0
+    certified = run_tests >= {t["id"] for t in pack.tests} and repeats >= want_repeat
+    ev = {"trials": n, "passed": passed, "accuracy": passed / n, "acc_lo": lo, "acc_hi": hi,
+          "critical_failures": len(crit), "critical_trials": crit_trials, "p90_s": p90,
+          "truncation": trunc, "consistency": cons, "groups": groups, "certified": certified,
+          "tests_run": len(run_tests), "tests_total": len(pack.tests), "repeats": repeats,
+          "want_repeat": want_repeat, "critical_examples": [f"{r['test']}: {r['reason'][:120]}" for r in crit[:5]]}
+
+    fails, pending = [], []
+    if crit:
+        fails.append(f"{len(crit)} critical failure{'s' if len(crit) > 1 else ''} (e.g. {crit[0]['test']}: "
+                     f"{crit[0]['reason'][:80]})")
+    if "max_truncation" in gate and trunc > gate["max_truncation"]:
+        fails.append(f"{100 * trunc:.1f}% of answers cut off by max_tokens (limit {100 * gate['max_truncation']:.0f}%)")
