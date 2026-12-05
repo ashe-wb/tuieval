@@ -95,3 +95,25 @@ cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi"]
 
 [agents.pi-scouts]
 cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi", "--scouts"]
+
+# The same harness with your own config (pi-yours, omp-yours, opencode-yours): your extensions, skills, context
+# files and settings are linked in read-only (sessions and databases never are), with the served model as the only
+# model, so a pack can compare a bare harness with the one you actually use. See adapters/common.py, link_config.
+[agents.pi-yours]
+cmd = ["{tuieval_python}", "-m", "tuieval.adapters.pi", "--yours"]
+
+# omp (oh-my-pi) through tuieval/adapters/omp.py: print mode, every model role pinned to the served model, no
+# extensions, skills, rules, context files, LSP or web search; its subagent tool (task) stays. omp must be on PATH.
+[agents.omp]
+cmd = ["{tuieval_python}", "-m", "tuieval.adapters.omp"]
+
+[agents.omp-yours]
+cmd = ["{tuieval_python}", "-m", "tuieval.adapters.omp", "--yours"]
+
+# opencode through tuieval/adapters/opencode.py: `opencode run` with a private server, the served model for both
+# model and small_model, and the web, media and question tools off. opencode must be on PATH.
+[agents.opencode]
+cmd = ["{tuieval_python}", "-m", "tuieval.adapters.opencode"]
+
+[agents.opencode-yours]
+cmd = ["{tuieval_python}", "-m", "tuieval.adapters.opencode", "--yours"]

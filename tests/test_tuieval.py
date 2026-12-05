@@ -3999,6 +3999,29 @@ class AgentPacks(unittest.TestCase):
         self.assertIn("mul: wrong/constant passes", p.stdout)
         self.assertNotEqual(p.returncode, 0)
 
+    def test_keep_work_and_criteria(self):
+        """keep_work = true copies each run's finished folder to artifacts/; each hidden test file is a
+        criterion with its own pass count; without keep_work nothing is kept."""
+        write(os.path.join(self.pack_dir, "tasks", "add", "hidden", "test_hidden_style.py"),
+              "def test_style_a():\n    pass\n\n\ndef test_style_b():\n    assert False\n")
+        self.pack_toml("keep_work = true\n")
+        p = self.run_pack()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        _, rows = self.rows()
+        add = rows["add"]
+        self.assertEqual(add["agent"]["criteria"], {"hidden": "2/2", "style": "1/2"})
+        self.assertFalse(add["pass"])
+        self.assertEqual(add["score"], 0.75)
+        self.assertEqual(rows["mul"]["agent"]["criteria"], {"hidden": "2/2"})
+        kept = os.path.join(self.ws, add["agent"]["work_saved"])
+        self.assertEqual(add["agent"]["work_saved"], os.path.join("artifacts", "m", "agentic", "add", "r0"))
+        self.assertIn("a + b", read(os.path.join(kept, "calc.py")))
+        self.assertFalse(os.path.exists(os.path.join(kept, ".git")))
+        self.assertEqual(json.loads(read(os.path.join(kept, "_tuieval.json")))["log"], add["log"])
+        self.pack_toml()
+        self.assertEqual(self.run_pack("--retest").returncode, 0)
+        self.assertNotIn("work_saved", self.rows()[1]["mul"]["agent"])
+
     def test_fix_passes_with_stats_diff_and_env(self):
         p = self.run_pack()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -4279,6 +4302,245 @@ class PiAdapter(unittest.TestCase):
         self.assertIn(json.dumps(os.path.realpath(os.path.expanduser("~"))), prof)
         self.assertIn(json.dumps(os.path.realpath(self.work)), prof)
         self.assertIn("(deny appleevent-send)", prof)
+
+
+FAKE_OMP = r"""
+import json, os, sys
+
+if sys.argv[1:] == ["--version"]:
+    print("omp/7.7.7")
+    sys.exit(0)
+cfg = os.environ["PI_CODING_AGENT_DIR"]
+with open(os.environ["FAKE_LOG"], "w") as f:
+    json.dump({"argv": sys.argv[1:], "models": json.load(open(os.path.join(cfg, "models.yml"))),
+               "config": open(os.path.join(cfg, "config.yml")).read(), "home": os.environ["HOME"],
+               "entries": sorted(os.listdir(cfg))}, f)
+
+
+def emit(ev):
+    print(json.dumps(ev), flush=True)
+
+
+def turn(text="", call=False, stop="toolUse", out=50):
+    content = ([{"type": "text", "text": text}] if text else []) + ([{"type": "toolCall", "name": "bash"}] if call else [])
+    emit({"type": "message_end", "message": {"role": "assistant", "stopReason": stop, "content": content,
+                                             "usage": {"input": 1000, "cacheRead": 100, "output": out}}})
+
+
+turns = int(os.environ.get("FAKE_TURNS", "3"))
+if os.environ.get("FAKE_RETRY"):
+    emit({"type": "auto_retry_start", "attempt": 1, "errorMessage": "500 Failed to parse tool call: invalid JSON"})
+emit({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "python -m pytest -q"}})
+emit({"type": "tool_execution_end", "toolName": "bash", "isError": True})                  # a failing command
+emit({"type": "tool_execution_start", "toolName": "edit", "args": {"path": "calc.py"}})
+emit({"type": "tool_execution_end", "toolName": "edit", "isError": True,
+      "result": {"content": [{"type": "text", "text": "Invalid arguments: expected string"}]}})
+emit({"type": "tool_execution_start", "toolName": "task", "args": {"tasks": [{}, {}]}})
+emit({"type": "tool_execution_end", "toolName": "task", "result": {"details": {
+    "results": [{"exitCode": 0}, {"error": "boom"}], "usage": {"input": 300, "cacheRead": 20, "output": 40}}}})
+turn(call=True)
+turn(text='<tool_call>{"name": "bash"}</tool_call>')                                      # a call written as text
+for _ in range(turns - 3):
+    turn(call=True)
+turn(text="Fixed calc.py", stop="stop", out=70)
+emit({"type": "agent_end", "isTerminal": True})
+"""
+
+FAKE_OPENCODE = r"""
+import json, os, sys
+
+if sys.argv[1:] == ["--version"]:
+    print("2.0.0")
+    sys.exit(0)
+with open(os.environ["FAKE_LOG"], "w") as f:
+    json.dump({"argv": sys.argv[1:], "config": json.load(open(os.environ["OPENCODE_CONFIG"])),
+               "xdg": os.environ.get("XDG_CONFIG_HOME"), "home": os.environ["HOME"],
+               "pwd_ok": os.environ.get("PWD") == os.getcwd()}, f)
+
+
+def emit(kind, **part):
+    print(json.dumps({"type": kind, "part": part}), flush=True)
+
+
+def step(reason, text="", tools=()):
+    emit("step_start")
+    for name, status, inp, err in tools:
+        emit("tool_use", tool=name, state={"status": status, "input": inp, "error": err})
+    if text:
+        emit("text", text=text)
+    emit("step_finish", reason=reason, tokens={"input": 900, "output": 40, "reasoning": 10, "cache": {"read": 100}})
+
+
+for _ in range(int(os.environ.get("FAKE_TURNS", "2"))):
+    step("tool-calls", tools=[("shell", "completed", {"command": "python -m pytest"}, None),
+                              ("edit", "error", {"filePath": "calc.py"}, "Invalid input: required property"),
+                              ("subagent", "completed", {"prompt": "look"}, None)])
+step("stop", text="Fixed calc.py")
+"""
+
+
+class HarnessAdapters(unittest.TestCase):
+    """The built-in omp and opencode adapters (and --yours for omp and pi): the command and config each builds,
+    the stats read from each harness's event stream, the turn limit, and parse errors counted apart from tool
+    errors. Fake omp/opencode/pi programs on PATH, no sandbox."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = self.tmp.name
+        self.bin = os.path.join(t, "bin")
+        os.makedirs(self.bin)
+        for name, src in (("omp", FAKE_OMP), ("opencode", FAKE_OPENCODE)):
+            exe = os.path.join(self.bin, name)
+            write(exe, f"#!{sys.executable}\n" + src)
+            os.chmod(exe, 0o755)
+        self.home = os.path.join(t, "realhome")
+        self.work = os.path.join(t, "work")
+        os.makedirs(self.work)
+        write(os.path.join(t, "task.md"), "Fix calc.py.\n")
+        self.env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ.get("PATH", ""), HOME=self.home,
+                        TUIEVAL_BASE_URL="http://127.0.0.1:9/v1", TUIEVAL_MODEL_ID="m", TUIEVAL_API_KEY="",
+                        TUIEVAL_PROMPT_FILE=os.path.join(t, "task.md"), TUIEVAL_STATS_FILE=os.path.join(t, "stats.json"),
+                        TUIEVAL_SAMPLING=json.dumps({"temperature": 0.6, "top_k": 20, "reasoning_effort": "high",
+                                                     "max_tokens": 8192}),
+                        TUIEVAL_CONTEXT="65536", TUIEVAL_MAX_TURNS="40", TUIEVAL_NO_SANDBOX="1",
+                        FAKE_LOG=os.path.join(t, "seen.json"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_adapter(self, module, *args, **env):
+        p = subprocess.run([sys.executable, "-m", f"tuieval.adapters.{module}", *args], cwd=self.work,
+                           env=dict(self.env, **env), capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p, json.loads(read(self.env["TUIEVAL_STATS_FILE"])), json.loads(read(self.env["FAKE_LOG"]))
+
+    def test_omp_bare(self):
+        p, stats, seen = self.run_adapter("omp")
+        argv = seen["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], "tuieval/m")
+        for role in ("smol", "slow", "plan"):
+            self.assertIn(f"--{role}=tuieval/m", argv)
+        for flag in ("--no-extensions", "--no-skills", "--no-context-files", "--no-session", "--offline"):
+            self.assertIn(flag, argv)
+        self.assertNotIn("web_search", argv[argv.index("--tools") + 1])
+        self.assertEqual(argv[argv.index("--thinking") + 1], "high")
+        self.assertEqual(argv[-2:], ["--", "Fix calc.py.\n"])
+        model = seen["models"]["providers"]["tuieval"]["models"][0]
+        self.assertEqual((model["contextWindow"], model["maxTokens"]), (65536, 8192))
+        self.assertEqual(model["compat"]["extraBody"], {"temperature": 0.6, "top_k": 20})
+        self.assertEqual(model["compat"]["maxTokensField"], "max_tokens")
+        self.assertIn("tuieval/m", seen["config"])
+        self.assertNotEqual(seen["home"], self.home)                    # a scratch HOME, even unsandboxed
+        self.assertEqual((stats["agent"], stats["turns"], stats["stop"], stats["final_message"]),
+                         ("omp 7.7.7", 3, "done", "Fixed calc.py"))
+        self.assertEqual((stats["tool_calls"], stats["tool_errors"], stats["parse_errors"], stats["ran_tests"]),
+                         (3, 1, 2, True))           # the failing bash command is not a tool error
+        self.assertEqual((stats["subagent_calls"], stats["subagent_tasks"], stats["subagent_failed"]), (1, 2, 1))
+        self.assertEqual((stats["input_tokens"], stats["output_tokens"]), (3 * 1100 + 320, 50 + 50 + 70 + 40))
+
+    def test_omp_retries_are_shown_and_counted(self):
+        p, stats, _ = self.run_adapter("omp", FAKE_RETRY="1")
+        self.assertEqual((stats["retries"], stats["parse_errors"]), (1, 3))
+        self.assertIn("! retry 1: 500 Failed to parse tool call", p.stdout)
+
+    def test_omp_turn_limit(self):
+        p, stats, _ = self.run_adapter("omp", FAKE_TURNS="10", TUIEVAL_MAX_TURNS="4")
+        self.assertEqual((stats["stop"], stats["turns"]), ("turn limit", 4))
+
+    def test_omp_yours_keeps_your_settings_but_pins_every_role(self):
+        agent = os.path.join(self.home, ".omp", "agent")
+        os.makedirs(os.path.join(agent, "extensions"))
+        os.makedirs(os.path.join(agent, "sessions"))
+        write(os.path.join(agent, "config.yml"),
+              "modelRoles:\n  default: llama/big\n  smol: sushi/other\ntheme:\n  dark: x\nhideThinkingBlock: false\n")
+        write(os.path.join(agent, "models.yml"), "{}")
+        write(os.path.join(agent, "agent.db"), "")
+        p, stats, seen = self.run_adapter("omp", "--yours")
+        self.assertNotIn("--no-extensions", seen["argv"])
+        self.assertNotIn("llama/big", seen["config"])
+        self.assertNotIn("sushi/other", seen["config"])
+        self.assertIn("theme:\n  dark: x", seen["config"])
+        self.assertIn("  smol: tuieval/m", seen["config"])
+        self.assertIn("extensions", seen["entries"])
+        self.assertNotIn("sessions", seen["entries"])
+        self.assertNotIn("agent.db", seen["entries"])
+        self.assertEqual(read(os.path.join(agent, "config.yml")).count("llama/big"), 1)   # yours untouched
+        self.assertEqual(stats["agent"], "omp 7.7.7 + your config")
+
+    def test_opencode_bare(self):
+        p, stats, seen = self.run_adapter("opencode", FAKE_TURNS="2")
+        argv = seen["argv"]
+        self.assertEqual(argv[:6], ["run", "--standalone", "--format", "json", "--auto", "--model"])
+        self.assertEqual(argv[argv.index("--model") + 1], "tuieval/m#high")
+        cfg = seen["config"]
+        self.assertEqual((cfg["model"], cfg["small_model"]), ("tuieval/m", "tuieval/m"))
+        model = cfg["provider"]["tuieval"]["models"]["m"]
+        self.assertEqual((model["limit"]["context"], model["limit"]["output"]), (65536, 8192))
+        self.assertEqual(model["options"], {"temperature": 0.6, "top_k": 20})
+        self.assertEqual(cfg["tools"]["websearch"], False)
+        self.assertTrue(seen["pwd_ok"])                 # PWD is the work folder, not tuieval's own
+        self.assertTrue(seen["xdg"].startswith(self.tmp.name) or "opencode-adapter" in seen["xdg"])
+        self.assertEqual((stats["agent"], stats["turns"], stats["stop"], stats["final_message"]),
+                         ("opencode 2.0.0", 3, "done", "Fixed calc.py"))
+        self.assertEqual((stats["tool_calls"], stats["tool_errors"], stats["parse_errors"], stats["subagent_calls"]),
+                         (6, 2, 2, 2))
+        self.assertEqual((stats["input_tokens"], stats["output_tokens"]), (3 * 1000, 3 * 50))
+        self.assertTrue(stats["ran_tests"])
+
+    def test_opencode_turn_limit(self):
+        p, stats, _ = self.run_adapter("opencode", FAKE_TURNS="10", TUIEVAL_MAX_TURNS="3")
+        self.assertEqual((stats["stop"], stats["turns"]), ("turn limit", 3))
+
+    def test_opencode_yours_keeps_your_config_but_not_your_models(self):
+        cfgdir = os.path.join(self.home, ".config", "opencode")
+        os.makedirs(cfgdir)
+        write(os.path.join(cfgdir, "opencode.json"), json.dumps(
+            {"model": "switchboard/big", "provider": {"switchboard": {}}, "instructions": ["RULES.md"]}))
+        write(os.path.join(cfgdir, "service.json"), '{"password": "secret"}')
+        write(os.path.join(cfgdir, "AGENTS.md"), "be brief")
+        p, stats, seen = self.run_adapter("opencode", "--yours", FAKE_TURNS="0")
+        cfg = seen["config"]
+        self.assertEqual((cfg["model"], list(cfg["provider"])), ("tuieval/m", ["tuieval"]))
+        self.assertEqual(cfg["instructions"], ["RULES.md"])
+        self.assertNotIn("tools", cfg)
+        linked = os.listdir(os.path.join(seen["xdg"], "opencode")) if os.path.isdir(seen["xdg"]) else None
+        self.assertIsNone(linked)               # the scratch folder is gone after the run
+        self.assertEqual(stats["agent"], "opencode 2.0.0 + your config")
+
+    def test_pi_yours_copies_small_files_and_skips_sessions(self):
+        pkg = os.path.join(self.tmp.name, "pi-pkg")
+        os.makedirs(os.path.join(pkg, "bin"))
+        write(os.path.join(pkg, "package.json"), '{"name": "@example/pi-coding-agent"}')
+        exe = os.path.join(pkg, "bin", "pi")
+        write(exe, f"#!{sys.executable}\n" + FAKE_PI)
+        os.chmod(exe, 0o755)
+        agent = os.path.join(self.home, ".pi", "agent")
+        os.makedirs(os.path.join(agent, "sessions"))
+        os.makedirs(os.path.join(agent, "extensions"))
+        write(os.path.join(agent, "settings.json"), json.dumps({"defaultProvider": "sushi", "theme": "x",
+                                                                "defaultThinkingLevel": "xhigh"}))
+        write(os.path.join(agent, "auth.json"), "{}")
+        from tuieval.adapters import common
+        dest = os.path.join(self.tmp.name, "cfg")
+        common.link_config(agent, dest, (r"sessions",), {"settings.json"})
+        self.assertEqual(sorted(os.listdir(dest)), ["auth.json", "extensions"])
+        self.assertFalse(os.path.islink(os.path.join(dest, "auth.json")))     # copied: pi locks it in place
+        self.assertTrue(os.path.islink(os.path.join(dest, "extensions")))
+        p = subprocess.run([sys.executable, "-m", "tuieval.adapters.pi", "--yours"], cwd=self.work,
+                           env=dict(self.env, PATH=os.path.join(pkg, "bin") + os.pathsep + self.env["PATH"],
+                                    FAKE_PI_LOG=self.env["FAKE_LOG"]),
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        seen = json.loads(read(self.env["FAKE_LOG"]))
+        self.assertNotIn("--no-extensions", seen["argv"])
+        self.assertEqual(list(seen["models"]["providers"]), ["tuieval"])
+        self.assertIn("your config", json.loads(read(self.env["TUIEVAL_STATS_FILE"]))["agent"])
+
+    def test_builtin_agents_are_registered(self):
+        import tomllib
+        from tuieval import engine
+        names = set(tomllib.loads(read(os.path.join(os.path.dirname(engine.__file__), "builtin.toml")))["agents"])
+        self.assertTrue({"pi", "pi-yours", "omp", "omp-yours", "opencode", "opencode-yours"} <= names)
 
 
 class ContextBench(unittest.TestCase):
