@@ -2436,6 +2436,7 @@ class Engine:
                     edited = agents.tampered(test, work)
                     log.write(f"\n=== STATS ===\n{json.dumps(stats, indent=1)}\n\n=== DIFF ===\n{patch}\n"
                               f"\n=== TESTS ({'PASS' if g['pass'] else 'FAIL'}) ===\n{g['output']}\n")
+                    saved = self._keep_work(job, test, rep, work, log_name) if job.pack.keep_work else None
                     break
             if not waits:
                 raise PackFailed(f"the agent kept reporting server errors on {test['id']}; answers so far kept, "
@@ -2461,10 +2462,51 @@ class Engine:
                 "agent": {"name": name, "version": stats.get("agent"), "stop": stop if stop != "exited" else
                           stats.get("stop") or "exited",
                           **{k: stats[k] for k in ("turns", "input_tokens", "output_tokens", "tool_calls",
-                                                   "tool_errors", "ran_tests", *agents.SUBAGENT_KEYS) if k in stats},
+                                                   "tool_errors", "parse_errors", "retries", "ran_tests",
+                                                   *agents.SUBAGENT_KEYS)
+                             if k in stats},
                           "exit_code": code, "tests_edited": edited, "visible": g["visible"],
-                          "hidden": g["hidden"], "failed": g["failed"], "diff": patch[:agents.DIFF_KEEP],
+                          "hidden": g["hidden"], "criteria": g.get("criteria") or {}, "failed": g["failed"],
+                          "diff": patch[:agents.DIFF_KEEP], **({"work_saved": saved} if saved else {}),
                           "diff_cut": len(patch) > agents.DIFF_KEEP}}
+
+    KEEP_WORK_MAX_FILE = 5 << 20      # bytes: larger files in a kept work folder are left out
+    KEEP_WORK_MAX_TOTAL = 50 << 20    # bytes: a kept work folder stops growing here
+    KEEP_WORK_SKIP = (".git", "__pycache__", ".pytest_cache", ".venv", "venv", "node_modules", ".mypy_cache")
+
+    def _keep_work(self, job, test, rep, work, log_name):
+        """Copy an agent's finished work folder to artifacts/<label>/<pack>/<task>/r<repeat>/ (packs with
+        keep_work = true), for reviewing what it made, not just whether it passed. Files over
+        KEEP_WORK_MAX_FILE and anything past KEEP_WORK_MAX_TOTAL are left out (listed in _omitted.txt).
+        Returns the folder relative to the workspace."""
+        rel = os.path.join("artifacts", job.label, job.pack.name, test["id"], f"r{rep}")
+        dest = os.path.join(self.root, rel)
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        os.makedirs(dest)
+        total, omitted = 0, []
+        for dirpath, dirnames, files in os.walk(work):
+            dirnames[:] = sorted(d for d in dirnames if d not in self.KEEP_WORK_SKIP)
+            for fn in sorted(files):
+                src = os.path.join(dirpath, fn)
+                r = os.path.relpath(src, work)
+                try:
+                    size = os.path.getsize(src)
+                except OSError:
+                    continue
+                if os.path.islink(src) or size > self.KEEP_WORK_MAX_FILE or total + size > self.KEEP_WORK_MAX_TOTAL:
+                    omitted.append(f"{r}\t{size}")
+                    continue
+                os.makedirs(os.path.join(dest, os.path.dirname(r)), exist_ok=True)
+                shutil.copy2(src, os.path.join(dest, r))
+                total += size
+        with open(os.path.join(dest, "_tuieval.json"), "w") as f:
+            json.dump({"model": job.label, "pack": job.pack.name, "task": test["id"], "repeat": rep,
+                       "log": log_name}, f, indent=1)
+        if omitted:
+            with open(os.path.join(dest, "_omitted.txt"), "w") as f:
+                f.write("\n".join(omitted) + "\n")
+        return rel
 
     def _log_request(self, job, test, res, meta):
         """Write the full exchange (prompt, reasoning, answer) to logs/live/; returns the file name."""
